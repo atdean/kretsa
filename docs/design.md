@@ -24,22 +24,34 @@ screens or trade dress.
 
 ## Screen
 
-**640 x 240, progressive (VDP2 hi-res A, 240 lines). All layers 8 bpp
-paletted.**
+**704 x 480, interlaced (VDP2 hi-res B + double-density interlace,
+`VDP2_TVMD_HORZ_HIRESO_B` / `VDP2_TVMD_INTERLACE_DOUBLE`). All layers 8 bpp
+paletted.** (Was 640 x 240 progressive; its 1:2 pixels made everything look
+squashed.)
 
-- Hi-res doubles the horizontal detail that dense panels need (88 columns of
-  8 px text at 704, 80 at 640).
-- Progressive means no interlace flicker. A UI made of 1-px horizontal bevels
-  flickers badly at 480i on a CRT, and most Satiator users are on CRTs or
-  upscalers.
-- Pixels are tall (1:2). Draw art for that: author at 640x240 and preview
-  stretched to 640x480. 1-px vertical lines are thin, 1-px horizontal lines
-  are bold. Round knobs are drawn as ellipses twice as wide as they are tall.
-- In hi-res VDP1 runs a 1024x256 8-bit framebuffer, so sprites use the same
-  palette scheme as the VDP2 layers (one shared 2048-colour CRAM).
-- 640 rather than 704 keeps everything inside CRT safe area.
-- Option for later: switch the library browser alone to 640x480i if it needs
-  more rows. It's static text, where flicker matters less.
+- Pixels are about 0.86:1 on NTSC, close to square, so art is drawn as
+  normal pixel art. Knobs and screws use ry = rx / 0.86 to come out round.
+- The outer 18 columns each side are in CRT overscan: rack ears only.
+- **2-line rule:** every horizontal edge, bevel, divider, meter segment and
+  LCD segment is 2 lines tall, so it exists in both fields and doesn't
+  flicker on a CRT. Big text (titles, LCD names, wordmark) uses the BIG font,
+  whose horizontal strokes are doubled.
+- Small text (5x7 CAPS/TEXT) keeps 1-px strokes for legibility; it is the only
+  part that flickers. `tools/mockup` writes a flicker map that flags it.
+- **CRT mode (setting):** a second set of tile/font graphics with a vertical
+  [1 2 1] flicker filter applied around 1-line features only. Static data,
+  swapped at runtime; the mockup's CRT variant needs 208 colours. Default off
+  (emulators and upscalers weave the fields and show the crisp version).
+- VRAM: a 704x480 8 bpp bitmap won't fit VDP2's 512 KB alongside anything
+  else, so the chassis must be 8x8 cells (the plan anyway).
+- VDP1 in double interlace draws alternate fields: the command list renders
+  each field's lines; moving parts redraw every field (see libyaul-examples
+  `vdp1-interlace`). Framebuffer stays 1024x256 8 bpp.
+- To verify against the VDP2 manual: background layer count and VRAM access
+  limits in hi-res. They decide whether the waveforms can be their own NBGs
+  or must be VDP1.
+- Not usable: libyaul's `HIRESO_AE/BE` 640/704x480 progressive modes need a
+  31 kHz monitor.
 
 ## Palette
 
@@ -52,7 +64,11 @@ paletted.**
 | Waveforms | blues: deep blue = bass-heavy, pale cyan = bright (WFM low/level ratio) |
 | Deck A / B | small coloured badges (orange A / blue B) |
 
-## Layout sketch (640 x 240)
+## Layout sketch
+
+Superseded by the rendered mockup: `python tools/mockup/render_mockup.py`
+(writes `build/mockup/`). The rough structure below still holds; at 704x480
+the rows are: top bar 28, decks + mixer 244, FX row 32, browser 140, status 14.
 
 ```
 +---------------------------------------------------------------------------+

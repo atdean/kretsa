@@ -138,9 +138,42 @@ TEXT = {
     '&': ['.##..', '#..#.', '.##..', '.#...', '#.#.#', '#..#.', '.##.#'],
     '#': ['.....', '.#.#.', '#####', '.#.#.', '#####', '.#.#.', '.....'],
     '·': ['.', '.', '.', '#', '.', '.', '.'],
+    '%': ['##..#', '##.#.', '...#.', '..#..', '.#...', '.#.##', '#..##'],
+    '+': ['.....', '..#..', '..#..', '#####', '..#..', '..#..', '.....'],
+    '±': ['..#..', '..#..', '#####', '..#..', '..#..', '.....', '#####'],
+    '<': ['...#', '..#.', '.#..', '#...', '.#..', '..#.', '...#'],
+    '>': ['#...', '.#..', '..#.', '...#', '..#.', '.#..', '#...'],
+    '=': ['.....', '.....', '#####', '.....', '#####', '.....', '.....'],
+    '*': ['.....', '#.#.#', '.###.', '#####', '.###.', '#.#.#', '.....'],
 }
 
 LABEL_H, TEXT_H = 5, 8
+
+
+def stretch(font, rowmap, widen=False):
+    """Derive a taller font by repeating rows (rowmap[i] copies of row i).
+
+    For 480i: doubling every row that carries a horizontal stroke means no
+    stroke exists in only one field, so the glyphs don't flicker on a CRT.
+    widen inserts a copy of the middle column into 5-wide glyphs."""
+    out = {}
+    for ch, rows in font.items():
+        new = []
+        for i, r in enumerate(rows):
+            if widen and len(r) == 5:
+                r = r[:3] + r[2] + r[3:]
+            new += [r] * rowmap[i]
+        out[ch] = new
+    return out
+
+
+# 480i fonts.
+#   CAPS: crisp 5x7 capitals for panel labels and buttons (1-px strokes).
+#   BIG:  6x12 condensed, every horizontal stroke 2 lines tall (flicker-safe),
+#         for titles, the wordmark and LCD text.
+CAPS = {k: v for k, v in TEXT.items() if not k.islower()}
+BIG = stretch(TEXT, [2, 1, 2, 2, 2, 1, 2, 2], widen=True)
+CAPS_H, BIG_H = 7, 12
 
 
 def _glyph(font, ch):
@@ -223,3 +256,34 @@ def draw_seg(canvas, x, y, s, on, off):
 
 def seg_width(s):
     return sum(2 if ch in '.:' else SEG_W + 1 for ch in s) - 1
+
+
+def draw_seg2(canvas, x, y, s, on, off, w=8, h=15, t=2, gap=2):
+    """Scalable seven-segment readout: segments t thick both ways, so the
+    horizontal ones span both interlace fields."""
+    mid = (h - t) // 2
+    for ch in s:
+        if ch in '.:':
+            if ch == '.':
+                canvas.rect(x, y + h - t, t, t, on)
+            else:
+                canvas.rect(x, y + mid - 3, t, t, on)
+                canvas.rect(x, y + mid + t + 1, t, t, on)
+            x += t + gap
+            continue
+        lit = SEG.get(ch, '')
+        for seg in 'abcdefg':
+            c = on if seg in lit else off
+            if seg == 'a': canvas.rect(x + t, y, w - 2 * t, t, c)
+            if seg == 'g': canvas.rect(x + t, y + mid, w - 2 * t, t, c)
+            if seg == 'd': canvas.rect(x + t, y + h - t, w - 2 * t, t, c)
+            if seg == 'f': canvas.rect(x, y + t, t, mid - t, c)
+            if seg == 'b': canvas.rect(x + w - t, y + t, t, mid - t, c)
+            if seg == 'e': canvas.rect(x, y + mid + t, t, h - mid - 2 * t, c)
+            if seg == 'c': canvas.rect(x + w - t, y + mid + t, t, h - mid - 2 * t, c)
+        x += w + gap
+    return x
+
+
+def seg2_width(s, w=8, t=2, gap=2):
+    return sum(t + gap if ch in '.:' else w + gap for ch in s) - gap

@@ -1,8 +1,8 @@
 """Tiny indexed-colour raster for Saturn pixel art (stdlib only).
 
-Everything is drawn into a 640x240 grid of palette indices. Pixels on the
-target screen are twice as tall as they are wide (hi-res, 240 lines), so
-anything that should look round uses ry = rx / 2.
+Everything is drawn into a grid of palette indices (704x480 for Kretsa), plus
+interlace helpers: ridges() finds 1-line features that flicker on a CRT and
+crt_filtered() softens them.
 """
 import math
 import struct
@@ -66,17 +66,19 @@ class Canvas:
     def vline(self, x, y, h, col):
         self.rect(x, y, 1, h, col)
 
-    def frame(self, x, y, w, h, col):
-        self.hline(x, y, w, col); self.hline(x, y + h - 1, w, col)
+    def frame(self, x, y, w, h, col, t=2):
+        """Outline; horizontal edges t lines tall (2 = present in both fields)."""
+        self.rect(x, y, w, t, col); self.rect(x, y + h - t, w, t, col)
         self.vline(x, y, h, col); self.vline(x + w - 1, y, h, col)
 
-    def bevel(self, x, y, w, h, fill, hi, lo, inset=False):
-        """Raised (or inset) box: 1-px highlight top/left, shadow bottom/right."""
+    def bevel(self, x, y, w, h, fill, hi, lo, inset=False, t=2):
+        """Raised (or inset) box: highlight top/left, shadow bottom/right.
+        Horizontal edges are t lines tall so they don't flicker in 480i."""
         if inset:
             hi, lo = lo, hi
         self.rect(x, y, w, h, fill)
-        self.hline(x, y, w - 1, hi); self.vline(x, y, h - 1, hi)
-        self.hline(x + 1, y + h - 1, w - 1, lo); self.vline(x + w - 1, y + 1, h - 1, lo)
+        self.rect(x, y, w - 1, t, hi); self.vline(x, y, h - 1, hi)
+        self.rect(x + 1, y + h - t, w - 1, t, lo); self.vline(x + w - 1, y + 1, h - 1, lo)
 
     def line(self, x0, y0, x1, y1, col):
         dx, dy = abs(x1 - x0), -abs(y1 - y0)
@@ -104,26 +106,87 @@ class Canvas:
             for xx in range(w):
                 self.set(x + xx, y + yy, indices[yy * w + xx])
 
+    # ---------------------------------------------------------- interlace
+    def lum_table(self):
+        return [(0.299 * r + 0.587 * g + 0.114 * b) / 255 for r, g, b in self.pal.colors]
+
+    def ridges(self, masks=(), thresh=0.2):
+        """Find 1-line features: pixels brighter (or darker) than both the line
+        above and below. On an interlaced CRT those exist in only one field and
+        flicker at 30 Hz. Returns {(x, y): height} for height > thresh."""
+        L = self.lum_table()
+        w, px = self.w, self.px
+        out = {}
+        for y in range(1, self.h - 1):
+            for x in range(w):
+                b = L[px[y * w + x]]
+                a = L[px[(y - 1) * w + x]]
+                c = L[px[(y + 1) * w + x]]
+                if b > a and b > c:
+                    hgt = min(b - a, b - c)
+                elif b < a and b < c:
+                    hgt = min(a - b, c - b)
+                else:
+                    continue
+                if hgt > thresh and not any(mx <= x < mx + mw and my <= y < my + mh
+                                            for mx, my, mw, mh in masks):
+                    out[(x, y)] = hgt
+        return out
+
+    def rgb(self):
+        return [self.pal.colors[i] for i in self.px]
+
+    def crt_filtered(self, masks=()):
+        """'CRT mode' variant: a [1 2 1]/4 vertical flicker filter applied only
+        around 1-line features, quantised to RGB555. Returns (rgb list, colours)."""
+        src = self.rgb()
+        out = list(src)
+        w = self.w
+        touch = set()
+        for (x, y) in self.ridges(masks):
+            touch.update(((x, y - 1), (x, y), (x, y + 1)))
+        for (x, y) in touch:
+            if 0 < y < self.h - 1:
+                a, b, c = src[(y - 1) * w + x], src[y * w + x], src[(y + 1) * w + x]
+                out[y * w + x] = tuple(to555((a[i] + 2 * b[i] + c[i]) // 4) for i in range(3))
+        return out, len(set(out))
+
     # ---------------------------------------------------------- output
-    def save_png(self, path, sx=1, sy=1):
-        """Indexed PNG; sx/sy = nearest-neighbour scale (sy=2*sx shows CRT aspect)."""
-        rows = []
-        for y in range(self.h):
+    def save_png(self, path, sx=1, sy=1, rows=None):
+        """Indexed PNG; sx/sy = nearest-neighbour scale. rows = subset of lines."""
+        lines = []
+        for y in (range(self.h) if rows is None else rows):
             src = self.px[y * self.w:(y + 1) * self.w]
             row = bytes(b for b in src for _ in range(sx))
-            rows.extend([b'\0' + row] * sy)
-        raw = b''.join(rows)
+            lines.extend([b'\0' + row] * sy)
         pal = b''.join(bytes(c) for c in self.pal.colors)
         pal += bytes(3 * (256 - len(self.pal.colors)))
+        write_png(path, self.w * sx, len(lines), 3, b''.join(lines), pal)
 
-        def chunk(t, d):
-            return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
-        with open(path, 'wb') as f:
-            f.write(b'\x89PNG\r\n\x1a\n')
-            f.write(chunk(b'IHDR', struct.pack('>IIBBBBB', self.w * sx, self.h * sy, 8, 3, 0, 0, 0)))
+
+def to555(v):
+    c5 = round(v * 31 / 255)
+    return (c5 << 3) | (c5 >> 2)
+
+
+def save_rgb_png(path, w, h, rgb, sx=1, sy=1):
+    lines = []
+    for y in range(h):
+        row = b''.join(bytes(p) * sx for p in rgb[y * w:(y + 1) * w])
+        lines.extend([b'\0' + row] * sy)
+    write_png(path, w * sx, h * sy, 2, b''.join(lines))
+
+
+def write_png(path, w, h, ctype, raw, pal=None):
+    def chunk(t, d):
+        return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+    with open(path, 'wb') as f:
+        f.write(b'\x89PNG\r\n\x1a\n')
+        f.write(chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, ctype, 0, 0, 0)))
+        if pal:
             f.write(chunk(b'PLTE', pal))
-            f.write(chunk(b'IDAT', zlib.compress(raw, 9)))
-            f.write(chunk(b'IEND', b''))
+        f.write(chunk(b'IDAT', zlib.compress(raw, 9)))
+        f.write(chunk(b'IEND', b''))
 
 
 # -------------------------------------------------------------- quantising
