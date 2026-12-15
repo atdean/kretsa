@@ -102,8 +102,11 @@ Implemented in `src/ui.c`:
   of 512 x 104 pixels, drawn 8 columns at a time ahead of the playhead and
   scrolled by hardware behind transparent holes in NBG0. Window 0 (the left
   half of the screen) keeps each one in its own deck.
+- **NBG3, 16 colours: the mouse cursor**, a 16x16 arrow in an otherwise blank
+  1024-pixel map; moving it is scrolling the map. The hover outline is drawn
+  into NBG0, keeping the pixels beneath it.
 - **Palettes:** bank 0 panels and browser thumbnails, banks 1 and 2 the same
   panel colours plus 128 for each deck's cover, bank 3 the waveforms.
 
-Not on screen for real yet: EQ, filter, gain, headphone cue, FX, loop and hot-cue
-buttons, playlists, search, SD card, CRT mode. They are drawn unlit.
+Not on screen for real yet: EQ, filter, gain, headphone cue, FX, loop buttons,
+ playlists, search, SD card, CRT mode. They are drawn unlit.

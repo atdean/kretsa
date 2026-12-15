@@ -89,8 +89,6 @@ def mixer(x, w=140):
             m.led(x + 24, cy + 4, False)
             m.led(x + w - 27, cy + 4, False, 'blue')
     cx = x + w // 2
-    m.vfader(cx - 24, y0 + 20, 150, 1.0)
-    m.vfader(cx + 11, y0 + 20, 150, 1.0)
     for dx in (-9, -4, 1, 6):
         m.vu(cx + dx, y0 + 20, 150, 0)
     label(cx - 20, y0 + 174, 'A', 'or'); label(cx + 15, y0 + 174, 'B', 'blue')
@@ -98,6 +96,36 @@ def mixer(x, w=140):
     m.button(x + 4, y0 + 192, 34, 18, 'CUE', 'off')
     m.button(x + w - 38, y0 + 192, 34, 18, 'CUE', 'off')
     label(cx - 46, y0 + 223, 'A', 'or'); label(cx + 41, y0 + 223, 'B', 'blue')
+
+
+# Everything on the panels that isn't drawn by src/ui.c but looks clickable:
+# (name, x, y, w, h). The cursor highlights these; clicking says 'not yet'.
+def later_controls():
+    out = []
+    for x in (XA, XB):
+        bx, by = x + 93, m.DECK_Y + 221
+        for s in ['IN', 'OUT', '1/2', '1', '2', '4', '8', '16', '32']:
+            bw = fonts.width(fonts.CAPS, s) + 6
+            out.append(('Loops', bx, by, bw, 18))
+            bx += bw + 1
+        for i in range(3):
+            out.append(('Effects', x + 104 + i * 46 - 11, m.FX_Y + 4, 22, 24))
+        out.append(('Effects', x + 232, m.FX_Y + 7, 25, 18))
+    for i, s in enumerate(['Gain', 'EQ', 'EQ', 'EQ', 'Filters']):
+        for kx in (XM + 12, XM + 140 - 12):
+            out.append((s, kx - 10, m.DECK_Y + 33 + i * 30 - 12, 21, 25))
+    for x in (XM + 4, XM + 102):
+        out.append(('Headphone cue', x, m.DECK_Y + 192, 34, 18))
+    out += [('Master volume', XM + 2, m.FX_Y + 4, 22, 24), ('Headphone cue', XM + 46, m.FX_Y + 4, 22, 24),
+            ('Headphone cue', XM + 104, m.FX_Y + 7, 32, 18)]
+    x = m.EAR + 78
+    for i, s in enumerate(['COLLECTION', 'PLAYLISTS', 'HISTORY', 'SATIATOR SD']):
+        bw = fonts.width(fonts.CAPS, s) + 12
+        if i:
+            out.append((['', 'Playlists', 'History', 'The SD card'][i], x, m.LIB_Y + 4, bw, 16))
+        x += bw + 2
+    out.append(('Search', m.W - m.EAR - 180, m.LIB_Y + 4, 177, 16))
+    return out
 
 
 def library():
@@ -206,6 +234,11 @@ def main():
     h += [f'#define {k} {v}' for k, v in defs.items()]
     h.append(f'static const uint16_t ui_led_x[{len(LED_X)}] = {{ ' + ', '.join(map(str, LED_X)) + ' };')
     h.append(f'static const uint16_t ui_list_col[{len(xs)}] = {{ ' + ', '.join(map(str, xs)) + ' };')
+    later = later_controls()
+    h += ['', '/* Drawn on the panels, not implemented yet */',
+          f'static const struct {{ const char *name; int16_t x, y, w, h; }} ui_later[{len(later)}] = {{']
+    h += [f'        {{ "{n}", {x}, {y}, {w}, {ht} }},' for n, x, y, w, ht in later]
+    h.append('};')
     h += ['', '/* Bitmap fonts, ASCII 0x20-0x7F (0x7F = middle dot), MSB = leftmost pixel */',
           'typedef struct { uint8_t w; uint8_t row[14]; } ui_glyph_t;']
     for name, font, r in (('font_caps', fonts.CAPS, 7), ('font_text', fonts.TEXT, 8), ('font_big', fonts.BIG, 14)):

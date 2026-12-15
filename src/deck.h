@@ -24,11 +24,15 @@
 #define DECK_SEGS          4
 #define DECK_RING_SAMPLES  (DECK_SEG_SAMPLES * DECK_SEGS)
 #define DECK_CART_BLOCKS   1024            /* 2 MB of cart = 47 s of audio */
-#define DECK_PRIME_BLOCKS  24              /* read after a cold seek or when low: 48 KB, 1.1 s of audio */
+#define DECK_PRIME_BLOCKS  24              /* background read while a deck is low: 48 KB, 1.1 s */
 #define DECK_LOW_BLOCKS    108             /* 5 s */
 #define DECK_READ_BLOCKS   64              /* background read: 128 KB, 3 s of audio, few seeks */
 #define CD_TIMEOUT_VBLANKS 90              /* 1.5 s without a sector: start the read again */
 #define CD_COPY_SECTORS    16              /* most sectors copied per main-loop pass */
+#define DECK_START_BLOCKS  12              /* blocks that must be there to start (0.5 s) */
+#define DECK_FETCH_BLOCKS  40              /* blocking read after a cold seek: 80 KB, 1.8 s */
+#define DECK_RING_STRIDE   0x9000          /* sound RAM per ring: 32 KB, a guard sample, slack */
+#define DECK_PITCH_MAX     800             /* +-8 % */
 #define DECK_CART_BYTES    (DECK_CART_BLOCKS * 2048)
 
 typedef struct deck_stats {
@@ -47,14 +51,16 @@ typedef struct deck {
         uint32_t frames;                   /* frames of audio */
 
         /* hardware */
-        uint8_t slot_l, slot_r;            /* SCSP slots */
-        uint32_t ram_l, ram_r;             /* sound RAM byte offsets of the rings */
+        uint8_t slot[2][2];                /* SCSP slots: [bank][left/right] */
+        uint32_t ram[2][2];                /* sound RAM byte offsets of their rings */
+        volatile uint8_t bank;             /* the bank being heard (or prepared) */
+        uint16_t rate_word;                /* OCT/FNS in the slots now */
         uint8_t *cart;                     /* cart ring base */
         int16_t (*stage)[2][DECK_SEG_SAMPLES]; /* decoded segments awaiting DMA */
 
         /* streaming state, shared between main program and VBlank handler */
-        volatile bool active;              /* VBlank handler services the deck */
-        volatile bool playing;
+        volatile bool playing;             /* audible; the position clock runs */
+        volatile bool feeding;             /* VBlank handler refills the ring */
         volatile uint32_t fill_block;      /* next block the CD reader will load */
         volatile uint32_t decode_block;    /* block the decoder is in */
 
@@ -68,9 +74,11 @@ typedef struct deck {
         volatile uint32_t start_vblank;
         volatile uint32_t pos;             /* frame being heard, advanced every VBlank */
         uint32_t pos_frac, pos_inc;        /* 16.16 */
+        uint32_t pos_skip;                 /* part of the next step that was before the start */
         uint32_t seg_frame[DECK_SEGS];     /* first track frame in each segment */
 
         int16_t pitch_x100;                /* pitch in 1/100 % (e.g. 120 = +1.20 %) */
+        int16_t bend_x100;                 /* temporary extra: platter nudge, beat lock */
         uint8_t fader_tl;                  /* extra attenuation from the mixer, 0.375 dB steps */
         deck_stats_t stats;
 } deck_t;
@@ -83,24 +91,34 @@ typedef struct deck {
 /* Once, from user_init: halt the sound CPU and take over the SCSP. */
 void deck_audio_init(void);
 
-void deck_init(deck_t *d, uint8_t slot_l, uint8_t slot_r, uint32_t ram_offset,
-    uint8_t *cart);
+/* Takes four SCSP slots and 4 * DECK_RING_STRIDE bytes of sound RAM. */
+void deck_init(deck_t *d, uint8_t first_slot, uint32_t ram_offset, uint8_t *cart);
 void deck_load(deck_t *d, const trackdb_record_t *track, uint32_t fad);
 
 /* VBlank-IN: refill finished ring segments of all decks, then move CD reads
  * along. Runs whatever the main program is doing. */
 void decks_service(deck_t *const decks[], uint32_t count);
 
-void deck_play(deck_t *d);
+void deck_play(deck_t *d);                 /* from where it is */
 void deck_pause(deck_t *d);
-void deck_seek(deck_t *d, uint32_t frame);
+void deck_seek(deck_t *d, uint32_t frame); /* keeps playing if it was */
+/* Play from a frame, gapless if already playing. With ref (a playing deck),
+ * shift the point by up to half a beat so the two decks' beats coincide. */
+void deck_start(deck_t *d, uint32_t frame, const deck_t *ref);
 void deck_pitch_set(deck_t *d, int16_t pitch_x100);
+/* Extra speed on top of the pitch, in 1/100 %: the platter nudge. */
+void deck_bend_set(deck_t *d, int16_t bend_x100);
 /* Mixer attenuation for this deck (crossfader, channel fader). */
 void deck_fader_set(deck_t *d, uint8_t tl);
 /* Blocking read for the main program; safe while decks are streaming. */
 bool deck_cd_read(uint32_t fad, void *dst, uint32_t bytes);
-/* Set d's pitch so its tempo matches master's (tempo sync, no phase yet). */
-void deck_sync_to(deck_t *d, const deck_t *master);
+/* Beat sync. Match: set d's pitch to master's tempo; false (and no change) if
+ * that is beyond +-8 %. Can align: both tracks have a beatgrid. Error: frames d
+ * must gain (or lose) to be on the beat. Follow: once per frame, hold it there. */
+bool deck_match_tempo(deck_t *d, const deck_t *master);
+bool deck_can_align(const deck_t *d, const deck_t *master);
+int32_t deck_beat_error(const deck_t *d, const deck_t *master);
+void deck_follow(deck_t *d, const deck_t *master);
 /* Effective tempo in 1/100 BPM. */
 uint32_t deck_bpm_x100(const deck_t *d);
 
@@ -113,8 +131,6 @@ typedef struct {
 } deck_cd_stats_t;
 extern deck_cd_stats_t deck_cd_stats;
 extern volatile uint32_t deck_vblanks;
-
-
 
 /* Frame now being heard (within about a VBlank, 17 ms). */
 uint32_t deck_position(const deck_t *d);

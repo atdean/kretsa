@@ -35,7 +35,7 @@ static const int8_t ima_adjust[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
 static void apply_level(deck_t *d);
 static void deck_service(deck_t *d);
 static void stream_service(deck_t *const decks[], uint32_t count);
-static void deck_stream(deck_t *d);
+static void deck_stream(deck_t *d, uint32_t blocks);
 static void cd_job_cancel(void);
 
 static volatile uint8_t cd_lock;           /* main program is using the CD block */
@@ -113,13 +113,29 @@ static void slot_setup(uint8_t slot, uint32_t sa, uint8_t pan)
         scsp_slot_word_set(slot, SCSP_SLOT_WORD_PAN, (7 << 13) | ((uint16_t)pan << 8));
 }
 
-static void slots_key(deck_t *d, bool on)
+static void slots_off(deck_t *d)
 {
-        scsp_slot_kyonb_set(d->slot_l, on);
-        scsp_slot_kyonb_set(d->slot_r, on);
+        for (uint32_t b = 0; b < 2; b++) {
+                scsp_slot_kyonb_set(d->slot[b][0], false);
+                scsp_slot_kyonb_set(d->slot[b][1], false);
+        }
         scsp_slot_kyonex_execute();
 }
 
+/* Apply pitch + bend to the hardware and the position clock. */
+static void set_rate(deck_t *d)
+{
+        const uint16_t pw = pitch_word((int16_t)(d->pitch_x100 + d->bend_x100));
+        if (pw == d->rate_word) {
+                return;
+        }
+        d->rate_word = pw;
+        d->pos_inc = frames_per_vblank(pw);
+        for (uint32_t b = 0; b < 2; b++) {
+                scsp_slot_word_set(d->slot[b][0], SCSP_SLOT_WORD_OCT_FNS, pw);
+                scsp_slot_word_set(d->slot[b][1], SCSP_SLOT_WORD_OCT_FNS, pw);
+        }
+}
 /* ------------------------------------------------------------------ decoder */
 
 static inline const uint8_t *cart_block(const deck_t *d, uint32_t block)
@@ -311,18 +327,19 @@ static void fill_segment(deck_t *d, uint8_t seg)
         int16_t *l = d->stage[seg][0];
         int16_t *r = d->stage[seg][1];
         const uint32_t at = seg * DECK_SEG_SAMPLES * sizeof(int16_t);
+        const uint32_t ram_l = d->ram[d->bank][0], ram_r = d->ram[d->bank][1];
 
         const uint16_t t0 = cpu_frt_count_get();
         d->seg_frame[seg] = d->frame;
         decode(d, l, r, DECK_SEG_SAMPLES);
         const uint16_t ticks = (uint16_t)(cpu_frt_count_get() - t0);
 
-        dma_push(d->ram_l + at, l, DECK_SEG_SAMPLES * sizeof(int16_t));
-        dma_push(d->ram_r + at, r, DECK_SEG_SAMPLES * sizeof(int16_t));
+        dma_push(ram_l + at, l, DECK_SEG_SAMPLES * sizeof(int16_t));
+        dma_push(ram_r + at, r, DECK_SEG_SAMPLES * sizeof(int16_t));
         if (seg == 0) {
                 /* Guard sample past the loop end, in case LEA is inclusive */
-                SOUND_RAM(d->ram_l)[DECK_RING_SAMPLES] = l[0];
-                SOUND_RAM(d->ram_r)[DECK_RING_SAMPLES] = r[0];
+                SOUND_RAM(ram_l)[DECK_RING_SAMPLES] = l[0];
+                SOUND_RAM(ram_r)[DECK_RING_SAMPLES] = r[0];
         }
         const uint32_t us = (uint32_t)ticks * 1000 / CPU_FRT_NTSC_352_128_COUNT_1MS;
         d->stats.decode_us = us;
@@ -330,43 +347,27 @@ static void fill_segment(deck_t *d, uint8_t seg)
 }
 /* ------------------------------------------------------------------ API */
 
-void deck_init(deck_t *d, uint8_t slot_l, uint8_t slot_r, uint32_t ram_offset, uint8_t *cart)
+void deck_init(deck_t *d, uint8_t first_slot, uint32_t ram_offset, uint8_t *cart)
 {
         memset(d, 0, sizeof(*d));
-        d->slot_l = slot_l;
-        d->slot_r = slot_r;
-        d->ram_l = ram_offset;
-        d->ram_r = ram_offset + 0x10000;
         d->cart = cart;
         /* 64 KB of high work RAM (SCU DMA can't read low work RAM) */
         d->stage = memalign(16, DECK_SEGS * sizeof(*d->stage));
         assert(d->stage != NULL);
 
-        for (uint32_t i = 0; i <= DECK_RING_SAMPLES; i++) {
-                SOUND_RAM(d->ram_l)[i] = 0;
-                SOUND_RAM(d->ram_r)[i] = 0;
+        for (uint32_t k = 0; k < 4; k++) {
+                const uint32_t bank = k >> 1, side = k & 1;
+                d->slot[bank][side] = (uint8_t)(first_slot + k);
+                d->ram[bank][side] = ram_offset + k * DECK_RING_STRIDE;
+                for (uint32_t i = 0; i <= DECK_RING_SAMPLES; i++) {
+                        SOUND_RAM(d->ram[bank][side])[i] = 0;
+                }
+                slot_setup(d->slot[bank][side], d->ram[bank][side], side ? PAN_HARD_RIGHT : PAN_HARD_LEFT);
         }
-        slot_setup(slot_l, d->ram_l, PAN_HARD_LEFT);
-        slot_setup(slot_r, d->ram_r, PAN_HARD_RIGHT);
+        d->rate_word = 0xFFFF;             /* not a real value; 0 is, for normal speed */
+        set_rate(d);
         apply_level(d);
 }
-
-void deck_load(deck_t *d, const trackdb_record_t *track, uint32_t fad)
-{
-        cd_lock++;
-        cd_job_cancel();
-        deck_pause(d);
-        d->track = track;
-        d->fad = fad;
-        d->blocks = track->blocks;
-        d->frames = track->frames;
-        d->fill_block = 0;
-        d->decode_block = 0;
-        apply_level(d);
-        deck_seek(d, 0);
-        cd_lock--;
-}
-
 /* Background CD reads: one at a time, for one deck. Every VBlank,
  * stream_service() starts one or collects the sectors that arrived, so the
  * decks stay fed whatever the main program is busy with. CD commands cost
@@ -406,10 +407,10 @@ static uint8_t *cart_slot(const deck_t *d, uint32_t block)
 /* Blocking read, used to prime a seek (with cd_lock held). Cancels any
  * background read, since it resets the CD block's buffer; that deck's read
  * is simply redone later. */
-static void deck_stream(deck_t *d)
+static void deck_stream(deck_t *d, uint32_t blocks)
 {
         cd_job_cancel();
-        const uint32_t n = stream_span(d, DECK_PRIME_BLOCKS);
+        const uint32_t n = stream_span(d, blocks);
         if (n == 0) {
                 return;
         }
@@ -551,6 +552,7 @@ static void cd_job_poll(void)
 }
 
 volatile uint32_t deck_vblanks;
+static volatile uint16_t tick_frt;         /* timer value at the last VBlank */
 
 /* VBlank-IN. The SCSP reports the play position of one slot at a time (MSLC
  * selects, CA reads), and CA only follows a new MSLC after the next sample.
@@ -565,14 +567,17 @@ void decks_service(deck_t *const decks[], uint32_t count)
         deck_t * const d = decks[monitored];
 
         deck_vblanks++;
+        tick_frt = t0;
         for (uint32_t i = 0; i < count; i++) {
-                if (decks[i]->active) {
-                        const uint32_t f = decks[i]->pos_frac + decks[i]->pos_inc;
+                if (decks[i]->playing) {
+                        /* the first VBlank after a start covers only part of a period */
+                        const uint32_t f = decks[i]->pos_frac + decks[i]->pos_inc - decks[i]->pos_skip;
+                        decks[i]->pos_skip = 0;
                         decks[i]->pos_frac = f & 0xFFFF;
                         decks[i]->pos += f >> 16;
                 }
         }
-        if (d->active && deck_vblanks - d->start_vblank >= 2) {
+        if (d->feeding && deck_vblanks - d->start_vblank >= 2) {
                 const uint8_t seg = scsp_ca_get() & (DECK_SEGS - 1);
                 if (seg != d->play_seg) {
                         /* It entered this segment within the last two VBlanks:
@@ -586,7 +591,7 @@ void decks_service(deck_t *const decks[], uint32_t count)
                 deck_service(d);
         }
         monitored = (monitored + 1) % count;
-        scsp_mslc_set(decks[monitored]->slot_l);
+        scsp_mslc_set(decks[monitored]->slot[decks[monitored]->bank][0]);
         dma_kick();
         const uint16_t t1 = cpu_frt_count_get();
         stream_service(decks, count);
@@ -603,91 +608,195 @@ static void deck_service(deck_t *d)
                 d->write_seg = (d->write_seg + 1) & (DECK_SEGS - 1);
         }
 }
-static void start(deck_t *d)
+/* ------------------------------------------------------------------ transport
+ * Each deck has two banks of slots and rings. A start or a jump decodes into
+ * the idle bank while the other one plays on, then swaps them with a single
+ * key-on: no gap, and the moment can be chosen to the sample. */
+
+#define VBLANK_TICKS  3732                 /* FRT ticks per VBlank, 223.7 kHz / 59.94 */
+#define LAUNCH_TICKS  2400                 /* key-on this long after a VBlank: its handler is done by then */
+#define LAUNCH_LEAD   7                    /* VBlanks needed to decode and copy three segments */
+
+static void silence(deck_t *d)
 {
-        /* Prime three segments, start both slots together at segment 0 */
+        d->feeding = false;
+        d->playing = false;
+        slots_off(d);
+}
+
+/* Is there enough of the track around this frame in the cart to start there? */
+static bool in_cart(const deck_t *d, uint32_t frame)
+{
+        const uint32_t block = frame / FRAMES_PER_BLOCK;
+        const uint32_t end = d->fill_block + (cd_job.deck == d ? cd_job.left : 0); /* a running read will overwrite up to here */
+        const uint32_t oldest = (end >= DECK_CART_BLOCKS) ? end - DECK_CART_BLOCKS + 1 : 0;
+        uint32_t need = block + DECK_START_BLOCKS;
+        if (need > d->blocks) need = d->blocks;
+        return block >= oldest && need <= d->fill_block;
+}
+
+/* Blocking CD read: empty the cart ring and refill it from this frame on. */
+static void fetch(deck_t *d, uint32_t frame)
+{
+        cd_job_cancel();                   /* before fill_block moves: finishing sets it */
+        d->fill_block = d->decode_block = frame / FRAMES_PER_BLOCK;
+        deck_stream(d, DECK_FETCH_BLOCKS);
+}
+
+/* Point the decoder at an exact frame that is in the cart. */
+static void decoder_at(deck_t *d, uint32_t frame)
+{
+        d->decode_block = frame / FRAMES_PER_BLOCK;
+        d->in_block = 0;
+        d->frame = d->decode_block * FRAMES_PER_BLOCK;
+        decode(d, NULL, NULL, frame - d->frame);
+}
+
+/* Beats since the grid's start, 16.16: the low half is the phase. */
+static int64_t beats_at(const deck_t *d, int64_t frame)
+{
+        return (frame - d->track->grid_frame) * d->track->bpm_16_16 / (60 * 44100);
+}
+
+static bool has_grid(const deck_t *d)
+{
+        return d->track != NULL && (d->track->flags & TRACK_F_TRAKTOR_GRID) && d->track->bpm_16_16 != 0;
+}
+
+/* Frames from `frame` to the nearest point on d's grid with the same beat
+ * phase as ref has at ref_pos. Within half a beat either way. */
+static int32_t beat_offset(const deck_t *d, int64_t frame, const deck_t *ref, int64_t ref_pos)
+{
+        const int16_t phase = (int16_t)(uint16_t)(beats_at(ref, ref_pos) - beats_at(d, frame));
+        return (int32_t)((int64_t)phase * (60 * 44100) / d->track->bpm_16_16);
+}
+
+void deck_start(deck_t *d, uint32_t frame, const deck_t *ref)
+{
+        if (d->track == NULL) {
+                return;
+        }
+        if (frame >= d->frames) frame = d->frames ? d->frames - 1 : 0;
+        if (ref != NULL && (!ref->playing || !has_grid(ref) || !has_grid(d))) ref = NULL;
+
+        cd_lock++;
+        d->feeding = false;                /* the old bank has over 180 ms left */
+
+        uint32_t at = 0, f = frame;
+        for (uint32_t tries = 0; tries < 3; tries++) {
+                f = frame;
+                if (ref != NULL) {
+                        /* where will ref be at the moment we key on? */
+                        const uint8_t mask = cpu_intc_mask_get();
+                        cpu_intc_mask_set(15);
+                        at = deck_vblanks + LAUNCH_LEAD;
+                        const uint64_t ref_pos = ((uint64_t)ref->pos << 16) + ref->pos_frac - ref->pos_skip +
+                            (uint64_t)ref->pos_inc * (LAUNCH_LEAD * VBLANK_TICKS + LAUNCH_TICKS) / VBLANK_TICKS;
+                        cpu_intc_mask_set(mask);
+                        int32_t to = (int32_t)frame + beat_offset(d, frame, ref, (int64_t)(ref_pos >> 16));
+                        if (to < 0) to += (int32_t)(((uint64_t)(60 * 44100) << 16) / d->track->bpm_16_16);
+                        f = (uint32_t)to;
+                        if (f >= d->frames) f = frame;
+                }
+                if (in_cart(d, f)) break;
+                silence(d);                /* this takes longer than the old bank lasts */
+                /* from a beat earlier: the target moves while we read */
+                fetch(d, (ref != NULL && f > 44100) ? f - 44100 : f);
+        }
+        decoder_at(d, f);
+        dma_drain();                       /* nothing in flight for the old bank */
+        d->bank ^= 1;
         for (uint8_t s = 0; s < DECK_SEGS - 1; s++) {
                 fill_segment(d, s);
         }
-        d->write_seg = DECK_SEGS - 1;
-        const uint16_t pw = pitch_word(d->pitch_x100);
-        scsp_slot_word_set(d->slot_l, SCSP_SLOT_WORD_OCT_FNS, pw);
-        scsp_slot_word_set(d->slot_r, SCSP_SLOT_WORD_OCT_FNS, pw);
         dma_drain();                       /* the first segments must be in place */
-        d->play_seg = 0;
-        d->pos = d->seg_frame[0];
+        cd_lock--;
+
+        if (ref != NULL) {
+                while ((int32_t)(deck_vblanks - at) < 0) { }
+                while (deck_vblanks == at && (uint16_t)(cpu_frt_count_get() - tick_frt) < LAUNCH_TICKS) { }
+        }
+        const uint8_t mask = cpu_intc_mask_get();
+        cpu_intc_mask_set(15);
+        scsp_slot_kyonb_set(d->slot[d->bank ^ 1][0], false);
+        scsp_slot_kyonb_set(d->slot[d->bank ^ 1][1], false);
+        scsp_slot_kyonb_set(d->slot[d->bank][0], true);
+        scsp_slot_kyonb_set(d->slot[d->bank][1], true);
+        scsp_slot_kyonex_execute();
+        const uint32_t since = (uint16_t)(cpu_frt_count_get() - tick_frt) % VBLANK_TICKS;
+        d->pos = f;
         d->pos_frac = 0;
-        d->pos_inc = frames_per_vblank(pw);
+        d->pos_skip = (uint32_t)((uint64_t)d->pos_inc * since / VBLANK_TICKS);
+        d->write_seg = DECK_SEGS - 1;
+        d->play_seg = 0;
         d->start_vblank = deck_vblanks;
-        slots_key(d, true);
-        d->active = true;
+        d->playing = true;
+        d->feeding = true;
+        cpu_intc_mask_set(mask);
 }
 
 void deck_play(deck_t *d)
 {
-        if (d->track == NULL || d->playing) {
-                return;
-        }
-        d->playing = true;
-        start(d);
-}
-
-void deck_pause(deck_t *d)
-{
         if (!d->playing) {
-                return;
+                deck_start(d, deck_position(d), NULL);
         }
-        const uint32_t pos = deck_position(d);
-        d->active = false;
-        slots_key(d, false);
-        d->playing = false;
-        deck_seek(d, pos);
 }
 
 void deck_seek(deck_t *d, uint32_t frame)
 {
-        const bool was_playing = d->playing;
-
+        if (d->playing) {
+                deck_start(d, frame, NULL);
+                return;
+        }
+        if (d->track == NULL) {
+                return;
+        }
+        if (frame >= d->frames) frame = d->frames ? d->frames - 1 : 0;
         cd_lock++;
-        if (was_playing) {
-                d->active = false;
-                slots_key(d, false);
-        }
-        if (frame >= d->frames) {
-                frame = d->frames ? d->frames - 1 : 0;
-        }
-        const uint32_t block = frame / FRAMES_PER_BLOCK;
-
-        /* Still in the cart ring? Then no CD access: instant. */
-        const uint32_t end = d->fill_block + (cd_job.deck == d ? cd_job.left : 0); /* a running read will overwrite up to here */
-        const uint32_t oldest = (end >= DECK_CART_BLOCKS) ? end - DECK_CART_BLOCKS + 1 : 0;
-        if (block < oldest || block >= d->fill_block) {
-                cd_job_cancel();                   /* before fill_block moves: finishing sets it */
-                d->fill_block = block;
-                d->decode_block = block;
-                deck_stream(d);                    /* blocking: first 16 blocks */
-        }
-        d->decode_block = block;
-        d->in_block = 0;
-        d->frame = block * FRAMES_PER_BLOCK;
-        decode(d, NULL, NULL, frame - d->frame);   /* run up to the exact frame */
-
+        if (!in_cart(d, frame)) fetch(d, frame);
+        decoder_at(d, frame);
+        d->pos = frame;
+        d->pos_frac = d->pos_skip = 0;
         cd_lock--;
+}
 
-        if (was_playing) {
-                start(d);
+void deck_pause(deck_t *d)
+{
+        if (d->playing) {
+                const uint32_t pos = deck_position(d);
+                silence(d);
+                deck_seek(d, pos);
         }
+}
+
+void deck_load(deck_t *d, const trackdb_record_t *track, uint32_t fad)
+{
+        cd_lock++;
+        cd_job_cancel();
+        silence(d);
+        d->track = track;
+        d->fad = fad;
+        d->blocks = track->blocks;
+        d->frames = track->frames;
+        d->fill_block = d->decode_block = 0;
+        d->bend_x100 = 0;
+        set_rate(d);
+        apply_level(d);
+        deck_seek(d, 0);
+        cd_lock--;
 }
 
 void deck_pitch_set(deck_t *d, int16_t pitch_x100)
 {
         d->pitch_x100 = pitch_x100;
-        const uint16_t pw = pitch_word(pitch_x100);
-        d->pos_inc = frames_per_vblank(pw);
-        scsp_slot_word_set(d->slot_l, SCSP_SLOT_WORD_OCT_FNS, pw);
-        scsp_slot_word_set(d->slot_r, SCSP_SLOT_WORD_OCT_FNS, pw);
+        set_rate(d);
 }
 
+void deck_bend_set(deck_t *d, int16_t bend_x100)
+{
+        d->bend_x100 = bend_x100;
+        set_rate(d);
+}
 static void apply_level(deck_t *d)
 {
         int32_t tl = DECK_TL_OFF;
@@ -699,8 +808,10 @@ static void apply_level(deck_t *d)
                 if (tl < 0) tl = 0;
                 if (tl > DECK_TL_OFF) tl = DECK_TL_OFF;
         }
-        scsp_slot_word_set(d->slot_l, SCSP_SLOT_WORD_TL, (uint16_t)tl);
-        scsp_slot_word_set(d->slot_r, SCSP_SLOT_WORD_TL, (uint16_t)tl);
+        for (uint32_t b = 0; b < 2; b++) {
+                scsp_slot_word_set(d->slot[b][0], SCSP_SLOT_WORD_TL, (uint16_t)tl);
+                scsp_slot_word_set(d->slot[b][1], SCSP_SLOT_WORD_TL, (uint16_t)tl);
+        }
 }
 
 void deck_fader_set(deck_t *d, uint8_t tl)
@@ -717,19 +828,52 @@ uint32_t deck_bpm_x100(const deck_t *d)
         return (uint32_t)(((uint64_t)d->track->bpm_16_16 * (uint32_t)(10000 + d->pitch_x100) / 100 + 32768) >> 16);
 }
 
-void deck_sync_to(deck_t *d, const deck_t *master)
+bool deck_match_tempo(deck_t *d, const deck_t *master)
 {
         if (d->track == NULL || master->track == NULL || d->track->bpm_16_16 == 0) {
-                return;
+                return false;
         }
         /* bpm_d * (1 + p_d) = bpm_m * (1 + p_m), in 1/100 % */
         const int64_t target = (int64_t)master->track->bpm_16_16 * (10000 + master->pitch_x100);
-        int32_t p = (int32_t)((target + d->track->bpm_16_16 / 2) / d->track->bpm_16_16) - 10000;
-        if (p > 800) p = 800;
-        if (p < -800) p = -800;
-        deck_pitch_set(d, (int16_t)p);
+        const int32_t p = (int32_t)((target + d->track->bpm_16_16 / 2) / d->track->bpm_16_16) - 10000;
+        if (p > DECK_PITCH_MAX || p < -DECK_PITCH_MAX) {
+                return false;
+        }
+        if (p != d->pitch_x100) deck_pitch_set(d, (int16_t)p);
+        return true;
 }
 
+bool deck_can_align(const deck_t *d, const deck_t *master)
+{
+        return has_grid(d) && has_grid(master);
+}
+
+int32_t deck_beat_error(const deck_t *d, const deck_t *master)
+{
+        if (!d->playing || !master->playing || !deck_can_align(d, master)) {
+                return 0;
+        }
+        const uint8_t mask = cpu_intc_mask_get();
+        cpu_intc_mask_set(15);
+        /* positions advance together in the VBlank handler; a start just made
+         * is ahead by the part of a period still to be skipped */
+        const int64_t pd = (int64_t)d->pos - (d->pos_skip >> 16);
+        const int64_t pm = (int64_t)master->pos - (master->pos_skip >> 16);
+        cpu_intc_mask_set(mask);
+        return beat_offset(d, pd, master, pm);
+}
+
+void deck_follow(deck_t *d, const deck_t *master)
+{
+        /* The SCSP's pitch steps (0.05-0.1 %) are too coarse to hold a tempo, so
+         * steer: the bend closes the gap in about a second, and as it crosses a
+         * step it alternates between the two nearest speeds, which averages out
+         * to exactly the right one. */
+        int32_t bend = deck_beat_error(d, master) / 4;
+        if (bend > 100) bend = 100;
+        if (bend < -100) bend = -100;
+        if (bend != d->bend_x100) deck_bend_set(d, (int16_t)bend);
+}
 static void stream_service(deck_t *const decks[], uint32_t count)
 {
         if (cd_lock != 0) {
@@ -760,9 +904,6 @@ static void stream_service(deck_t *const decks[], uint32_t count)
 
 uint32_t deck_position(const deck_t *d)
 {
-        if (!d->active) {
-                return d->frame;
-        }
         const uint32_t pos = d->pos;
         return (pos < d->frames) ? pos : d->frames;
 }

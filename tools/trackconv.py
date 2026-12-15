@@ -171,6 +171,35 @@ def cover_indexed(pic_bytes, w, h, ncolors):
     return struct.pack(f'>{ncolors}H', *pal) + idx
 
 
+def traktor_lead_s(path):
+    """Seconds by which Traktor's timeline runs ahead of our decoded audio.
+
+    Traktor counts silence that ffmpeg drops: the Xing/Info header frame (it is
+    a valid, silent MP3 frame) and, for files whose LAME tag ffmpeg trusts, the
+    encoder delay. Uncorrected, grids and cues are 26-51 ms late, by different
+    amounts per file. tools/check_grids.py measures what is left."""
+    with open(path, 'rb') as f:
+        head = f.read(10)
+        if head[:3] == b'ID3':
+            f.seek(10 + ((head[6] & 127) << 21 | (head[7] & 127) << 14 | (head[8] & 127) << 7 | (head[9] & 127)))
+        else:
+            f.seek(0)
+        frame = f.read(400)
+    sync = next((i for i in range(len(frame) - 4) if frame[i] == 0xFF and frame[i + 1] & 0xE0 == 0xE0), None)
+    lead = 0.0
+    if sync is not None and (b'Xing' in frame[sync:sync + 200] or b'Info' in frame[sync:sync + 200]):
+        mpeg1 = (frame[sync + 1] >> 3) & 3 == 3
+        rate = ((44100, 48000, 32000) if mpeg1 else (22050, 24000, 16000))[min(2, (frame[sync + 2] >> 2) & 3)]
+        lead += (1152 if mpeg1 else 576) / rate
+    out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'a:0', '-show_entries',
+                          'stream=start_time', '-of', 'csv=p=0', str(path)], capture_output=True, text=True)
+    try:
+        lead += float(out.stdout.strip().rstrip(','))
+    except ValueError:
+        pass
+    return lead
+
+
 def ms_to_frame(ms):
     return int(round(ms * RATE / 1000))
 
@@ -247,12 +276,13 @@ def main():
             cues = []
             if tk and tk.bpm:
                 bpm = tk.bpm
-                grid_ms = tk.grid_ms
+                lead_ms = traktor_lead_s(f) * 1000
+                grid_ms = tk.grid_ms - lead_ms if tk.grid_ms is not None else None
                 grid = ms_to_frame(grid_ms) if grid_ms is not None else 0
                 flags |= dbformat.F_TRAKTOR_GRID if grid_ms is not None else dbformat.F_BPM_TAG_ONLY
                 for c in sorted(tk.cues, key=lambda c: (c.hotcue < 0, c.start_ms)):
                     cues.append({'type': c.type, 'hotcue': c.hotcue, 'name': c.name,
-                                 'start_frame': ms_to_frame(c.start_ms),
+                                 'start_frame': max(0, ms_to_frame(c.start_ms - lead_ms)),
                                  'length_frames': ms_to_frame(c.length_ms)})
                 key_index = tk.key_index
             else:

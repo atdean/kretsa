@@ -2,18 +2,19 @@
  * Kretsa: two decks, a mixer and a library on the Saturn.
  *
  * deck.c streams and plays from the VBlank interrupt; ui.c draws; this file
- * loads things and turns the pad into actions. Pad 1 works on the deck whose
- * letter is lit (Y switches):
- *   A play/pause   B back to start   START sync tempo to the other deck
- *   X pitch reset  LEFT/RIGHT pitch -/+0.1 %   L/R pitch -/+1 %
- *   Z + LEFT/RIGHT crossfader       UP/DOWN pick a track   C load it
- *
- * Built with KRETSA_SELFTEST, it plays a fixed script instead (see
+ * loads things and turns the pad into actions. Pad 1:
+ *   D-pad  moves the cursor        C  click, or hold and drag a fader
+ *   A      start/stop the active deck at its nearest cue point
+ *   B      switch the active deck (its letter is lit)
+ *   L/R    platter nudge, slower/faster, while the active deck isn't synced
+ * * Built with KRETSA_SELFTEST, it plays a fixed script instead (see
  * selftest()), for tools/verify_playback.py to check against a recording.
  */
 #include <yaul.h>
 
+#include <stdarg.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,14 +32,18 @@
 #define COVER_BUFFER    ((uint8_t *)LWRAM(0xF8000))
 #define UI_BIN_BUFFER   THUMB_BUFFER                    /* before the thumbs load */
 
-#define XFADE_MAX 16
+#define XFADE_MAX 32
+#define VOLUME_MAX 140                 /* fader travel in lines; this far down is off */
+#define NUDGE_X100 300                 /* platter nudge: 3 % faster or slower */
 
 void bench_run(uint32_t fad);
 
 static cdfs_filelist_t filelist;
 static deck_t deck_a, deck_b;
 static deck_t *const decks[2] = { &deck_a, &deck_b };
-static ui_state_t ui = { .deck = { &deck_a, &deck_b }, .xfade_max = XFADE_MAX };
+static ui_state_t ui = {
+        .deck = { &deck_a, &deck_b }, .xfade_max = XFADE_MAX, .cursor_x = 352, .cursor_y = 240
+};
 static uint8_t xfade = XFADE_MAX / 2;  /* 0 = all A, 16 = all B */
 static volatile uint32_t vblanks;
 
@@ -96,36 +101,122 @@ static const trackdb_record_t *track_at(const trackdb_header_t *h, uint32_t i)
 }
 
 /* Load a track onto a deck: audio first, then its waveform and cover. */
+/* How long each part of the last load took, in VBlanks (status bar of the
+ * loading self-test). */
+static struct { uint32_t audio, wfm, cover, draw; } load_v;
+
 static bool load_track(uint8_t i, const trackdb_record_t *t)
 {
         char name[16];
+        uint32_t v0 = vblanks;
         snprintf(name, sizeof(name), "%.8s.ADP", t->base);
         const cdfs_filelist_entry_t *adp = find_entry(name);
         if (adp == NULL) {
                 return false;
         }
         deck_load(decks[i], t, adp->starting_fad);
+        load_v.audio = vblanks - v0; v0 = vblanks;
 
         snprintf(name, sizeof(name), "%.8s.WFM", t->base);
         const bool wfm = read_file(name, WFM_BUFFER(i), WFM_BYTES);
+        load_v.wfm = vblanks - v0; v0 = vblanks;
         snprintf(name, sizeof(name), "%.8s.CVP", t->base);
         const bool cover = read_file(name, COVER_BUFFER, UI_COVER_BYTES);
+        load_v.cover = vblanks - v0; v0 = vblanks;
         ui_deck_loaded(i, wfm ? WFM_BUFFER(i) : NULL, cover ? COVER_BUFFER : NULL);
+        load_v.draw = vblanks - v0;
         return true;
 }
 
-/* Crossfader: each side stays at full level up to the centre, then fades. */
-static void __unused xfade_set(uint8_t x)
+/* Channel faders and crossfader together set each deck's level. The
+ * crossfader keeps each side at full level up to the centre, then fades. */
+static void levels_set(void)
 {
-        static const uint8_t fade_tl[XFADE_MAX / 2 + 1] = {
-                0, 3, 7, 12, 18, 26, 37, 56, DECK_TL_OFF
+        static const uint8_t fade_tl[XFADE_MAX / 2 + 1] = {     /* 0.375 dB steps */
+                0, 1, 3, 5, 7, 9, 12, 15, 18, 22, 26, 31, 37, 45, 56, 75, DECK_TL_OFF
         };
-        xfade = x;
-        deck_fader_set(&deck_a, fade_tl[x > XFADE_MAX / 2 ? x - XFADE_MAX / 2 : 0]);
-        deck_fader_set(&deck_b, fade_tl[x < XFADE_MAX / 2 ? XFADE_MAX / 2 - x : 0]);
+        for (uint8_t i = 0; i < 2; i++) {
+                const int32_t past = i ? XFADE_MAX / 2 - xfade : xfade - XFADE_MAX / 2;
+                const uint32_t v = ui.volume[i];
+                const uint32_t tl = fade_tl[past > 0 ? past : 0] + (v >= VOLUME_MAX ? DECK_TL_OFF : v * v / 200);
+                deck_fader_set(decks[i], (uint8_t)(tl > DECK_TL_OFF ? DECK_TL_OFF : tl));
+        }
 }
 
-#if defined(KRETSA_SELFTEST) && KRETSA_SELFTEST < 3
+static void __unused xfade_set(uint8_t x)
+{
+        xfade = x;
+        levels_set();
+}
+
+/* ------------------------------------------------------------------ messages */
+static uint32_t notice_until;
+
+static void __printflike(1, 2) notify(const char *fmt, ...)
+{
+        char s[96];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(s, sizeof(s), fmt, ap);
+        va_end(ap);
+        ui_notice(s);
+        notice_until = vblanks + 180;
+}
+
+/* ------------------------------------------------------------------ sync
+ * One deck can follow the other: ui.synced[i] means deck i follows. Its tempo
+ * is matched, starts and jumps land on the beat, and deck_follow() holds it
+ * there. Either deck may jump: both keep the beats together. */
+
+/* The deck to line up with when starting or moving deck i, or NULL. */
+static const deck_t * __attribute__((unused)) beat_ref(uint8_t i)
+{
+        return (ui.synced[0] || ui.synced[1]) ? decks[i ^ 1] : NULL;
+}
+
+static void sync_off(void)
+{
+        for (uint8_t i = 0; i < 2; i++) {
+                ui.synced[i] = false;
+                deck_bend_set(decks[i], 0);
+        }
+}
+
+static void __unused sync_on(uint8_t i)
+{
+        deck_t *d = decks[i], *m = decks[i ^ 1];
+
+        sync_off();
+        ui.master = i ^ 1;
+        if (!deck_match_tempo(d, m)) {
+                notify("Can't sync: the tempos are more than 8 %c apart", '%');
+                return;
+        }
+        ui.synced[i] = true;
+        if (!deck_can_align(d, m)) {
+                notify("Tempo synced. One of the tracks has no beatgrid, so the beats aren't");
+        } else if (d->playing && m->playing) {
+                deck_start(d, deck_position(d), m);
+        }
+}
+
+/* Once per frame: hold the follower on the beat. */
+static void sync_update(void)
+{
+        for (uint8_t i = 0; i < 2; i++) {
+                deck_t *d = decks[i], *m = decks[i ^ 1];
+                if (!ui.synced[i]) continue;
+                if (!deck_match_tempo(d, m)) {
+                        sync_off();
+                        notify("Sync off: the tempos are more than 8 %c apart", '%');
+                } else {
+                        const int32_t e = deck_beat_error(d, m);
+                        if (e > 2000 || e < -2000) deck_start(d, deck_position(d), m);  /* 45 ms: too far to steer */
+                        else deck_follow(d, m);
+                }
+        }
+}
+#if defined(KRETSA_SELFTEST) && KRETSA_SELFTEST != 3
 #define SCRIPTED 1             /* the script drives the decks, not the pad */
 /* Fixed scripts on the VBlank clock (60 Hz); verify_playback.py knows them.
  * KRETSA_SELFTEST=1, one deck:
@@ -135,6 +226,10 @@ static void __unused xfade_set(uint8_t x)
  *   0 s   A plays T000 from 0:00, B plays T001 from 1:00, crossfader all A
  *   10 s  crossfader all B
  *   20 s  B syncs to A, crossfader centre (both)
+ *   25 s  crossfader all A in even seconds, all B in odd ones
+ *   35 s  A +2 %, B follows          45 s  B jumps to 1:30, on the beat
+ * KRETSA_SELFTEST=4, loading: A plays T000 from 0:00, crossfader all A; every
+ *   6 s from 4 s on, the next track is loaded on B. Timings in the status bar.
  * KRETSA_SELFTEST=3 scripts button presses instead: see pad_script().      */
 static void selftest(void)
 {
@@ -150,47 +245,66 @@ static void selftest(void)
         case 4: if (t >= 60 * 42) { deck_play(&deck_a); step++; } break;
         default: break;
         }
+#elif KRETSA_SELFTEST == 4
+        if (t >= 60U * (4 + 6 * step) && step < 10) {
+                step++;
+                load_track(1, track_at(ui.db, step % ui.db->count));
+        }
 #else
         switch (step) {
         case 0: if (t >= 60 * 10) { xfade_set(XFADE_MAX); step++; } break;
-        case 1: if (t >= 60 * 20) { deck_sync_to(&deck_b, &deck_a); xfade_set(XFADE_MAX / 2); step++; } break;
+        case 1: if (t >= 60 * 20) { sync_on(1); xfade_set(XFADE_MAX / 2); step++; } break;
+        case 2: if (t >= 60 * 35) { deck_pitch_set(&deck_a, 200); step++; } break;
+        case 3: if (t >= 60 * 45) { deck_start(&deck_b, 44100 * 90, &deck_a); step++; } break;
         default: break;
+        }
+        if (t >= 60 * 25) {                /* one deck at a time, a second each */
+                const uint8_t x = ((t / 60) & 1) ? XFADE_MAX : 0;
+                if (x != xfade) xfade_set(x);
         }
 #endif
 }
 #else
 static smpc_peripheral_digital_t pad;
 
-static int16_t clamp_pitch(int32_t p)
-{
-        return (int16_t)(p > 800 ? 800 : p < -800 ? -800 : p);
-}
+/* Written by the VBlank handler, so the cursor and clicks never wait for the
+ * main program. */
+static volatile int16_t cursor_x = 352, cursor_y = 240;
+static volatile uint16_t pad_taps;             /* buttons pressed since last read */
+static volatile int16_t click_x, click_y;      /* cursor when C went down */
 
-/* Sampled every VBlank so a press is never lost; the main loop takes the
- * accumulated presses. Holding the D-pad repeats after 0.3 s, 15 a second. */
-static smpc_peripheral_digital_t pad_taps;
+enum { B_RIGHT = 0x8000, B_LEFT = 0x4000, B_DOWN = 0x2000, B_UP = 0x1000, B_START = 0x0800,
+       B_A = 0x0400, B_C = 0x0200, B_B = 0x0100, B_R = 0x0080, B_X = 0x0040, B_Y = 0x0020, B_Z = 0x0010, B_L = 0x0008 };
 
 #ifdef KRETSA_SELFTEST
-/* KRETSA_SELFTEST=3: press buttons on a schedule, to test controls(). Ends
- * with deck B focused, playing track 3 at +0.33 %, crossfader at 5 of 16. */
+/* KRETSA_SELFTEST=3: press buttons on a schedule, to test the controls. x > 0
+ * puts the cursor there first. Expected end state in the comments. */
 static void pad_script(void)
 {
-        enum { RIGHT = 0x8000, LEFT = 0x4000, DOWN = 0x2000, UP = 0x1000, START = 0x0800,
-               A = 0x0400, C = 0x0200, B = 0x0100, R = 0x0080, X = 0x0040, Y = 0x0020, Z = 0x0010, L = 0x0008 };
-        static const struct { uint16_t from, to, buttons; } script[] = {
-                { 60, 63, A },                  /* play A */
-                { 120, 123, Y },                /* focus B */
-                { 150, 153, A },                /* play B */
-                { 180, 183, START },            /* sync B to A */
-                { 300, 303, DOWN }, { 320, 323, DOWN },
-                { 360, 363, C },                /* load track 3 on B; keeps playing */
-                { 480, 483, R },                /* +1 % */
-                { 540, 600, Z }, { 550, 553, LEFT | Z }, { 560, 563, LEFT | Z }, { 570, 573, LEFT | Z },
-                { 660, 664, UP }, { 720, 724, DOWN },
+        static const struct { uint16_t from, to, buttons; int16_t x, y; } script[] = {
+                { 60, 63, B_A, 0, 0 },                  /* play A from its nearest cue */
+                { 150, 153, B_B, 0, 0 },                /* active deck: B */
+                { 180, 183, B_C, 500, 245 },            /* click B's SYNC */
+                { 240, 243, B_A, 0, 0 },                /* play B, on the beat */
+                { 420, 423, B_C, 580, 245 },            /* click hot cue 4: jump, on the beat */
+                { 600, 603, B_C, 300, 408 },            /* click track 4 (2 clicks load it) */
+                { 640, 643, B_C, 300, 408 },            /* load it on B, keeps playing, synced */
+                { 900, 903, B_C, 352, 262 },            /* grab the crossfader ... */
+                { 903, 960, B_C | B_RIGHT, 0, 0 },      /* ... and drag it all the way right */
+                { 1000, 1003, B_C, 335, 62 },           /* grab A's channel fader ... */
+                { 1003, 1023, B_C | B_DOWN, 0, 0 },     /* ... and pull it down some way */
+                { 1100, 1103, B_C, 390, 300 },          /* SPLIT: 'not yet' message */
+                { 1160, 1161, 0, 590, 225 },            /* rest on B's overview */
         };
         uint16_t now = 0;
         for (uint32_t i = 0; i < sizeof(script) / sizeof(script[0]); i++) {
-                if (vblanks >= script[i].from && vblanks < script[i].to) now |= script[i].buttons;
+                if (vblanks >= script[i].from && vblanks < script[i].to) {
+                        now |= script[i].buttons;
+                        if (vblanks == script[i].from && script[i].x > 0) {
+                                cursor_x = script[i].x;
+                                cursor_y = script[i].y;
+                        }
+                }
         }
         static uint16_t before;
         pad.pressed.raw = now;
@@ -201,77 +315,234 @@ static void pad_script(void)
 
 static void pad_sample(void)
 {
-        static uint8_t held_for;
+        static int32_t speed, fx = 352 << 8, fy = 240 << 8;
 
         smpc_peripheral_process();
         smpc_peripheral_digital_port(1, &pad);
 #ifdef KRETSA_SELFTEST
         pad_script();
-#endif
-        uint16_t taps = pad.held.raw;
-        const uint16_t dpad = pad.pressed.raw & 0xF000;
-        if (dpad == 0 || (taps & 0xF000) != 0) {
-                held_for = 0;
-        } else if (++held_for >= 22) {
-                held_for = 18;
-                taps |= dpad;
+        if (cursor_x != (fx >> 8) || cursor_y != (fy >> 8)) {
+                fx = cursor_x << 8;
+                fy = cursor_y << 8;
         }
-        pad_taps.held.raw |= taps;
+#endif
+        const uint16_t b = pad.pressed.raw;
+
+        /* Starts at a pixel per VBlank for aiming, reaches 7 in half a second */
+        if ((b & (B_LEFT | B_RIGHT | B_UP | B_DOWN)) == 0) {
+                speed = 0x100;
+        } else {
+                if (b & B_LEFT) fx -= speed;
+                if (b & B_RIGHT) fx += speed;
+                if (b & B_UP) fy -= speed;
+                if (b & B_DOWN) fy += speed;
+                if (fx < 18 << 8) fx = 18 << 8;
+                if (fx > 684 << 8) fx = 684 << 8;
+                if (fy < 4 << 8) fy = 4 << 8;
+                if (fy > 472 << 8) fy = 472 << 8;
+                cursor_x = (int16_t)(fx >> 8);
+                cursor_y = (int16_t)(fy >> 8);
+                speed += 0x34;
+                if (speed > 0x700) speed = 0x700;
+        }
+        if (pad.held.raw & B_C) {
+                click_x = cursor_x;
+                click_y = cursor_y;
+        }
+        pad_taps |= pad.held.raw;
+}
+
+/* Start of the cue, loop or grid marker nearest to where the deck is. */
+static uint32_t nearest_cue(const deck_t *d)
+{
+        const int32_t pos = (int32_t)deck_position(d);
+        int32_t best = d->track->grid_frame > 0 ? d->track->grid_frame : 0;
+
+        for (uint32_t i = 0; i < d->track->cue_count; i++) {
+                const int32_t at = (int32_t)d->track->cues[i].start_frame;
+                if (abs(at - pos) < abs(best - pos)) best = at;
+        }
+        return (uint32_t)best;
+}
+
+static void stop_at_cue(deck_t *d)
+{
+        const uint32_t cue = nearest_cue(d);
+        deck_pause(d);
+        deck_seek(d, cue);
+}
+
+static void load_selected(void)
+{
+        const uint8_t f = ui.focus;
+        const bool was_playing = decks[f]->playing;
+
+        /* Loading the deck the other one follows would drag that one to a new
+         * tempo: hand the lead over, so the new track follows instead. */
+        const bool linked = ui.synced[0] || ui.synced[1];
+        ui.synced[0] = ui.synced[1] = false;
+        deck_bend_set(decks[f ^ 1], 0);
+        if (!load_track(f, track_at(ui.db, ui.sel))) {
+                notify("That track's audio file is missing from the disc");
+                return;
+        }
+        if (linked) sync_on(f);
+        if (was_playing) deck_start(decks[f], 0, beat_ref(f));
+}
+
+static void click(const ui_control_t *c)
+{
+        deck_t *d = decks[c->deck];
+
+        switch (c->action) {
+        case UI_FOCUS:
+                ui.focus = c->deck;
+                break;
+        case UI_PLAY:
+                if (d->playing) deck_pause(d);
+                else deck_start(d, deck_position(d), beat_ref(c->deck));
+                break;
+        case UI_CUE:
+                stop_at_cue(d);
+                break;
+        case UI_CUE_PLAY:
+                deck_start(d, nearest_cue(d), beat_ref(c->deck));
+                break;
+        case UI_SYNC:
+                if (ui.synced[c->deck]) sync_off(); else sync_on(c->deck);
+                break;
+        case UI_MASTER:
+                if (ui.synced[c->deck]) sync_on(c->deck ^ 1);      /* swap roles */
+                else ui.master = c->deck;
+                break;
+        case UI_HOTCUE:
+                for (uint32_t i = 0; i < d->track->cue_count; i++) {
+                        if (d->track->cues[i].hotcue == c->arg) {
+                                const uint32_t at = d->track->cues[i].start_frame;
+                                if (d->playing) deck_start(d, at, beat_ref(c->deck));
+                                else deck_seek(d, at);
+                                return;
+                        }
+                }
+                notify("Nothing stored on hot cue %u", c->arg + 1);
+                break;
+        case UI_SEEK: {
+                int32_t px = click_x - (c->x + 1);
+                if (px < 0) px = 0;
+                const uint32_t at = (uint32_t)((uint64_t)px * d->frames / 230);
+                if (d->playing) deck_start(d, at, beat_ref(c->deck));
+                else deck_seek(d, at);
+                break;
+        }
+        case UI_TEMPO:
+                if (ui.synced[c->deck]) notify("Sync is on: deck %c sets the tempo", c->deck ? 'A' : 'B');
+                break;
+        case UI_ROW: {
+                const uint32_t i = ui.top + c->arg;
+                if (i >= ui.db->count) break;
+                if (i == ui.sel) {
+                        load_selected();
+                } else {
+                        ui.sel = i;
+                        notify("Click again to load it on deck %c", ui.focus ? 'B' : 'A');
+                }
+                break;
+        }
+        case UI_LATER:
+                notify("%s: not working yet", c->name);
+                break;
+        default:
+                break;
+        }
+}
+
+static int32_t limit(int32_t v, int32_t lo, int32_t hi)
+{
+        return v < lo ? lo : v > hi ? hi : v;
+}
+
+/* C is held down on a fader: it moves as far as the cursor has since. */
+static void drag(const ui_control_t *c, int32_t from, int32_t dx, int32_t dy)
+{
+        deck_t *d = decks[c->deck];
+
+        switch (c->action) {
+        case UI_TEMPO:
+                if (!ui.synced[c->deck]) {
+                        /* 0.15 % per line; sticks at 0 on the way past */
+                        int32_t p = limit(from + dy * DECK_PITCH_MAX / 55, -DECK_PITCH_MAX, DECK_PITCH_MAX);
+                        if (p > -12 && p < 12) p = 0;
+                        if (p != d->pitch_x100) deck_pitch_set(d, (int16_t)p);
+                }
+                break;
+        case UI_VOLUME:
+                ui.volume[c->deck] = (uint8_t)limit(from + dy, 0, VOLUME_MAX);
+                levels_set();
+                break;
+        case UI_XFADE:
+                xfade_set((uint8_t)limit(from + dx / 2, 0, XFADE_MAX));
+                break;
+        case UI_SCROLL:
+                if (ui.db->count > UI_LIST_ROWS) {
+                        ui.top = (uint32_t)limit(from + dy * (int32_t)ui.db->count / (UI_LIST_ROWS * 14), 0,
+                            (int32_t)(ui.db->count - UI_LIST_ROWS));
+                }
+                break;
+        default:
+                break;
+        }
 }
 
 static void controls(void)
 {
-        smpc_peripheral_digital_t in;
+        static const ui_control_t *grabbed;
+        static int32_t grab_from, grab_x, grab_y;
 
         const uint8_t mask = cpu_intc_mask_get();
         cpu_intc_mask_set(15);
-        in = pad_taps;
-        in.pressed = pad.pressed;
-        pad_taps.held.raw = 0;
+        const uint16_t taps = pad_taps, down = pad.pressed.raw;
+        const int32_t x = cursor_x, y = cursor_y, cx = click_x, cy = click_y;
+        pad_taps = 0;
         cpu_intc_mask_set(mask);
 
-        if (in.held.button.y) ui.focus ^= 1;
+        if (taps & B_B) ui.focus ^= 1;
+        deck_t *d = decks[ui.focus];
+        if (taps & B_A) {
+                if (d->playing) stop_at_cue(d);
+                else deck_start(d, nearest_cue(d), beat_ref(ui.focus));
+        }
 
-        const uint8_t f = ui.focus;
-        deck_t *d = decks[f];
-        const int16_t p = d->pitch_x100;
-
-        if (in.held.button.a) {
-                if (d->playing) deck_pause(d); else deck_play(d);
-        }
-        if (in.held.button.b) deck_seek(d, 0);
-        if (in.held.button.x) deck_pitch_set(d, 0);
-        if (in.pressed.button.z) {
-                if (in.held.button.right && xfade < XFADE_MAX) xfade_set(xfade + 1);
-                if (in.held.button.left && xfade > 0) xfade_set(xfade - 1);
-        } else {
-                if (in.held.button.right) deck_pitch_set(d, clamp_pitch(p + 10));
-                if (in.held.button.left) deck_pitch_set(d, clamp_pitch(p - 10));
-        }
-        if (in.held.button.r) deck_pitch_set(d, clamp_pitch(p + 100));
-        if (in.held.button.l) deck_pitch_set(d, clamp_pitch(p - 100));
-        if (d->pitch_x100 != p) {                  /* nudged by hand: no longer in sync */
-                ui.synced[f] = false;
-                if (ui.synced[f ^ 1]) ui.synced[f ^ 1] = false;
-        }
-        if (in.held.button.start) {
-                deck_sync_to(d, decks[f ^ 1]);
-                ui.synced[f] = true;
-                ui.synced[f ^ 1] = false;
-                ui.master = f ^ 1;
-        }
-        if (in.held.button.down && ui.sel + 1 < ui.db->count) ui.sel++;
-        if (in.held.button.up && ui.sel > 0) ui.sel--;
-        if (in.held.button.c) {
-                const bool was_playing = d->playing;
-                if (load_track(f, track_at(ui.db, ui.sel))) {
-                        ui.synced[f] = ui.synced[f ^ 1] = false;
-                        if (was_playing) deck_play(d);
+        if (taps & B_C) {
+                grabbed = ui_hit(cx, cy);
+                if (grabbed != NULL) {
+                        grab_x = cx;
+                        grab_y = cy;
+                        grab_from = grabbed->action == UI_TEMPO ? decks[grabbed->deck]->pitch_x100
+                            : grabbed->action == UI_VOLUME ? ui.volume[grabbed->deck]
+                            : grabbed->action == UI_SCROLL ? (int32_t)ui.top : xfade;
+                        click(grabbed);
                 }
         }
+        if (!(down & B_C)) grabbed = NULL;
+        else if (grabbed != NULL) drag(grabbed, grab_from, x - grab_x, y - grab_y);
+
+        sync_update();
+        /* Platter nudge: only for decks mixed by hand */
+        for (uint8_t i = 0; i < 2; i++) {
+                if (ui.synced[i]) continue;
+                int16_t bend = 0;
+                if (i == ui.focus && !ui.synced[i ^ 1]) {
+                        bend = (down & B_R) ? NUDGE_X100 : (down & B_L) ? -NUDGE_X100 : 0;
+                }
+                if (bend != decks[i]->bend_x100) deck_bend_set(decks[i], bend);
+        }
+
+        ui.cursor_x = (int16_t)x;
+        ui.cursor_y = (int16_t)y;
+        ui.hover = grabbed != NULL ? grabbed : ui_hit(x, y);
+        ui.pressed = grabbed != NULL;
 }
 #endif
-
 static void status_line(void)
 {
         char s[128];
@@ -280,6 +551,13 @@ static void status_line(void)
         for (uint32_t i = 0; i < ui.db->count; i++) {
                 secs += track_at(ui.db, i)->frames / track_at(ui.db, i)->sample_rate;
         }
+#if defined(KRETSA_SELFTEST) && KRETSA_SELFTEST == 4
+        snprintf(s, sizeof(s), "load in frames: audio %lu waveform %lu cover %lu draw %lu \x7f buffers %lu / %lu s \x7f underruns %lu",
+            load_v.audio, load_v.wfm, load_v.cover, load_v.draw, deck_buffered_x10(&deck_a) / 10,
+            deck_buffered_x10(&deck_b) / 10, deck_a.stats.underruns);
+        ui_notice(s);
+        return;
+#endif
         snprintf(s, sizeof(s), "%u tracks \x7f %lu:%02lu \x7f on disc \x7f deck buffers %lu s / %lu s \x7f underruns %lu \x7f cd errors %lu",
             ui.db->count, secs / 60, secs % 60, deck_buffered_x10(&deck_a) / 10, deck_buffered_x10(&deck_b) / 10,
             deck_a.stats.underruns + deck_b.stats.underruns,
@@ -318,11 +596,10 @@ int main(void)
         if (ui.db == NULL) stop("No track library on this disc. Make one with tools/trackconv.py.");
         ui.thumbs = read_file("THUMBS.BIN", THUMB_BUFFER, THUMB_BYTES) ? THUMB_BUFFER : NULL;
 
-        /* Sound RAM: deck A rings at 0x00000/0x10000, deck B at 0x20000/0x30000.
-         * Cart: 2 MB each. */
+        /* 4 SCSP slots, 144 KB of sound RAM and 2 MB of cart each */
         uint8_t *cart = (uint8_t *)dram_cart_area_get();
-        deck_init(&deck_a, 0, 1, 0x00000, cart);
-        deck_init(&deck_b, 2, 3, 0x20000, cart + DECK_CART_BYTES);
+        deck_init(&deck_a, 0, 0, cart);
+        deck_init(&deck_b, 4, 4 * DECK_RING_STRIDE, cart + DECK_CART_BYTES);
         load_track(0, track_at(ui.db, 0));
         if (ui.db->count > 1) load_track(1, track_at(ui.db, 1));
         xfade_set(XFADE_MAX / 2);
@@ -333,11 +610,12 @@ int main(void)
         deck_play(&deck_a);
         deck_play(&deck_b);
 #elif defined(SCRIPTED)
+        if (KRETSA_SELFTEST == 4) xfade_set(0);
         deck_play(&deck_a);
 #endif
         vblanks = 0;
 #ifndef SCRIPTED
-        pad_taps.held.raw = 0;             /* ignore presses made while loading */
+        pad_taps = 0;                      /* ignore presses made while loading */
 #endif
 
         /* One pass per frame. The decks don't depend on it keeping up. */
@@ -345,14 +623,18 @@ int main(void)
         for (;;) {
 #ifdef SCRIPTED
                 selftest();
+                sync_update();
 #else
                 controls();
 #endif
+                for (uint32_t i = 0; i < 2; i++) {    /* ran off the end */
+                        if (decks[i]->playing && deck_position(decks[i]) >= decks[i]->frames) deck_pause(decks[i]);
+                }
                 ui.xfade = xfade;
                 ui_update(&ui);
                 if (vblanks - status_at >= 60) {
                         status_at = vblanks;
-                        status_line();
+                        if ((int32_t)(vblanks - notice_until) >= 0) status_line();
                 }
                 vdp2_sync();
                 const uint16_t t0 = cpu_frt_count_get();

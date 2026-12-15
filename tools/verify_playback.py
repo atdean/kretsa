@@ -179,12 +179,13 @@ def scsp_rate(p):
 
 def two_deck(args):
     """Script: A (T000 from 0:00) and B (T001 from 1:00) both playing;
-    0-10 s crossfader all A, 10-20 s all B, 20 s B syncs to A + centre."""
+    0-10 s crossfader all A, 10-20 s all B, 20 s B syncs to A + centre,
+    35 s A goes +2 % and B follows, 45 s B jumps to 1:30."""
     import json
     rate, RL, RR = read_wav(args.wav)
     print(f'recording: {len(RL) / rate:.1f} s at {rate} Hz')
-    (a0, AL, AR), = decode_ref(args.adp, [(0, 40)])
-    (b0, BL, BR), = decode_ref(args.deck_b, [(55, 100)])
+    (a0, AL, AR), = decode_ref(args.adp, [(0, 62)])
+    (b0, BL, BR), = decode_ref(args.deck_b, [(55, 112)])
     renv = envelope(RL, RR, rate)
     envA = envelope(AL, AR, REF_RATE)
     envB = envelope(BL, BR, REF_RATE)
@@ -241,37 +242,76 @@ def two_deck(args):
         print(f'  A level while faded out: {ka:+.4f} (B {kb:+.4f})')
         bad += abs(ka) > 0.01
 
-    # both, B synced: fit the mix as a*A + b*B
-    tracks = json.loads((Path(args.library) / 'tracks.json').read_text('utf-8'))
-    bpm16 = [round(t['bpm'] * 65536) for t in tracks[:2]]
-    p_sync = c_div(bpm16[0] * 10000 + bpm16[1] // 2, bpm16[1]) - 10000
-    rb = scsp_rate(p_sync)
-    print(f'\ncentre, B synced: pitch {p_sync / 100:+.2f} % -> rate {rb:.5f}x '
-          f'(tempo {tracks[1]["bpm"] * rb:.3f} vs A {tracks[0]["bpm"]:.3f} BPM)')
-    for sec in (23, 28):
-        x = rec_at(sec)
-        ga = posA[8] + (sec - 8) * REF_RATE
-        gb = posB[18] + 2 * REF_RATE + (sec - 20) * REF_RATE * rb
-        # A runs at a constant rate, so its position is known exactly. Use it as
-        # is: a real slip then shows up as a bad fit.
-        pa = ga
-        aseg = resample(AL, a0, pa, ratio, n)
-        ka = sum(u * v for u, v in zip(x, aseg)) / sum(v * v for v in aseg)
-        resid = [u - ka * v for u, v in zip(x, aseg)]
-        cb, pb = align_list(resid, BL, b0, gb, ratio * rb, 400)
-        ka, kb, cfit = lsq2(x, aseg, resample(BL, b0, pb, ratio * rb, n))
-        print(f'  {sec:2d} s  A at {pa / REF_RATE:7.3f} s, B at {pb / REF_RATE:7.3f} s; '
-              f'mix = {ka:.3f}*A + {kb:.3f}*B, fit {cfit:.4f}')
-        bad += cfit < 0.98
-        posB[sec] = pb
-    if 23 in posB and 28 in posB:
-        measured = (posB[28] - posB[23]) / (5 * REF_RATE)
-        print(f'  B plays at {measured:.5f}x (expected {rb:.5f}x)')
-        bad += abs(measured - rb) > 0.0002
+    # Both decks, B synced: separate the mix into A and B at several moments and
+    # see where each one's beats fall. The decks steer their speed slightly to
+    # stay together, so positions are searched for, not extrapolated.
+    tracks = json.loads((Path(args.library) / 'tracks.json').read_text('utf-8'))[:2]
 
+    def phase(t, frame):                       # in beats
+        return (frame - t['grid_frame']) * t['bpm'] / (60 * REF_RATE)
+
+    print('\nbeat sync (A leads, B follows):')
+    # The mix itself, once: both decks at the centre of the crossfader
+    x = rec_at(22)
+    aseg = resample(AL, a0, posA[8] + 14 * REF_RATE, ratio, n)
+    k = sum(u * w for u, w in zip(x, aseg)) / sum(w * w for w in aseg)
+    rb = tracks[0]['bpm'] / tracks[1]['bpm']
+    _, pb = align_list([u - k * w for u, w in zip(x, aseg)], BL, b0,
+                       posB[18] + 4 * REF_RATE, ratio * rb, 11000)
+    ka, kb, fit = lsq2(x, aseg, resample(BL, b0, pb, ratio * rb, n))
+    print(f'  22 s: mix = {ka:.3f}*A + {kb:.3f}*B, fit {fit:.4f}')
+    bad += fit < 0.97
+
+    # Then alternate seconds of A and B alone. A's speed is constant apart from
+    # the change at 35 s, so its position during B's seconds is interpolated.
+    end = min(64, int((len(RL) - n) / rate - t0))
+    pa, pb_list = {}, {}
+    guess = posA[8]
+    last = 8.0
+    for s in range(26, end, 2):
+        at = s + 0.5
+        r = scsp_rate(200) if at > 35.5 else 1.0
+        g = guess + (at - last) * REF_RATE * r
+        if last < 35 < at:
+            g = guess + ((35 - last) + (at - 35) * r) * REF_RATE
+        c, p = align_list(rec_at(at), AL, a0, g, ratio * r, 2000)
+        if c < 0.95:
+            print(f'  {at} s: A not found ({c:.3f})')
+            bad += 1
+            continue
+        pa[at], guess, last = p, p, at
+    gb, last = pb, 22.0
+    print('  rec s   B at      match   beats apart')
+    worst = 0
+    for s in range(25, end, 2):
+        at = s + 0.5
+        r = (scsp_rate(200) if at > 35.5 else 1.0) * rb
+        g, wide = gb + (at - last) * REF_RATE * r, 2500
+        if s == 45:                        # waiting for the disc: a short gap
+            continue
+        if last < 45 < at:
+            # somewhere in the second after 45 s; one beat looks much like the
+            # next, so search all of it and take the best
+            g, wide = (90 + (at - 45.6) * r) * REF_RATE, 30000
+        c, p = align_list(rec_at(at), BL, b0, g, ratio * r, wide)
+        gb, last = p, at
+        lo, hi = at - 1, at + 1
+        if lo in pa and hi in pa and not lo < 35.2 < hi:
+            a_now = (pa[lo] + pa[hi]) / 2
+        elif lo in pa and lo > 35.2:
+            a_now = pa[lo] + REF_RATE * scsp_rate(200)
+        else:
+            continue
+        d = (phase(tracks[0], a_now) - phase(tracks[1], p) + 0.5) % 1 - 0.5
+        ms = d * 60000 / tracks[0]['bpm']
+        ok = c > 0.95 and abs(ms) < 5
+        worst = max(worst, abs(ms))
+        bad += not ok
+        note = '   (A went +2 %)' if s == 37 else '   (B jumped to 1:30)' if s == 47 else ''
+        print(f'  {at:5.1f}  {p / REF_RATE:8.3f}   {c:.4f}   {ms:+6.2f} ms{note}' + ('' if ok else '   <--'))
+    print(f'  worst {worst:.2f} ms apart')
     print('\nPASS' if bad == 0 else f'\n{bad} problem(s)')
     return 1 if bad else 0
-
 
 def main():
     ap = argparse.ArgumentParser()
@@ -356,9 +396,6 @@ def main():
         bad += bool(flag)
         print(f'{sec:5d}  {ref_t - 0.5 * r:7.2f}  {pos:7.2f}   {rr:.4f}   {c:.3f}{flag}')
 
-    if 31 in found:
-        print(f'\nseek to 2:00: audio from 2:00 starts {31 - 30 - (found[31][1] - 120):.2f} s after the '
-              'script asks (includes waiting for the main loop)')
     if 39 in found and 43 in found:
         # where the silence really is, then the track position either side of it
         s_from, s_to = e0 + 39 * ENV, e0 + 44 * ENV
@@ -399,6 +436,11 @@ def main():
         k = 0 if part == 'A' else 1
         ref0 = ref0a if part == 'A' else ref0b
         rs = int((t0 / rate + sec) * rate)
+        if sec == 33:     # after the seek: one beat resembles the next, so search wide
+            pos = fine_align(RL, BL, ref0, rs, pos * REF_RATE, ratio, search=40000)[1] / REF_RATE
+            print(f'  (the seek to 2:00 took {3 - (pos - 120):.2f} s)')
+        elif sec == 38 and 33 in found:
+            pos = found[33][1] + 5
         cl, pl = fine_align(RL, AL if k == 0 else BL, ref0, rs, pos * REF_RATE, ratio)
         cr, pr = fine_align(RR, AR if k == 0 else BR, ref0, rs, pos * REF_RATE, ratio)
         cx, _ = fine_align(RL, AR if k == 0 else BR, ref0, rs, pos * REF_RATE, ratio)

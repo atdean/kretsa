@@ -6,6 +6,7 @@
  *         (tools/mockup/build_ui.py); live parts are redrawn when they change.
  *   NBG1  deck A's waveform, NBG2 deck B's: 512-pixel rings, hardware
  *         scrolled behind transparent holes in NBG0.
+ *   NBG3  the mouse cursor, on top of everything.
  */
 #ifndef KRETSA_UI_H
 #define KRETSA_UI_H
@@ -20,15 +21,38 @@
 #define UI_THUMB_BYTES 192      /* per track in THUMBS.BIN */
 #define UI_LIST_ROWS   7
 
+/* What a control does. The UI only knows where they are; main.c acts. */
+enum ui_action {
+        UI_LATER,                       /* not implemented: name says what */
+        UI_FOCUS, UI_PLAY, UI_CUE, UI_CUE_PLAY, UI_SYNC, UI_MASTER,
+        UI_HOTCUE,                      /* arg = 0-7 */
+        UI_SEEK, UI_TEMPO, UI_VOLUME, UI_XFADE,
+        UI_ROW,                         /* arg = 0-6, visible row */
+        UI_SCROLL
+};
+
+typedef struct {
+        uint8_t action, deck, arg;
+        int16_t x, y, w, h;
+        const char *name;
+} ui_control_t;
+
+/* Control under a point, or NULL. */
+const ui_control_t *ui_hit(int32_t x, int32_t y);
+
 typedef struct {
         deck_t *deck[2];
         bool synced[2];
         uint8_t master;                 /* deck the other one follows */
         uint8_t focus;                  /* deck the pad controls */
         uint8_t xfade, xfade_max;
+        uint8_t volume[2];              /* channel faders, lines down from the top: 0-140 */
+        int16_t cursor_x, cursor_y;
+        const ui_control_t *hover;      /* outlined; NULL = none */
+        bool pressed;                   /* ... in orange while held down */
         const trackdb_header_t *db;
         const uint8_t *thumbs;          /* NULL = none */
-        uint32_t sel;                   /* selected library row */
+        uint32_t sel, top;              /* selected track, first one listed */
         uint8_t cpu_pct;
         bool cart_ok;
 } ui_state_t;

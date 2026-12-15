@@ -3,6 +3,7 @@
  */
 #include <yaul.h>
 
+#include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -13,7 +14,7 @@
  * A0/A1/B0  panel cells, one per screen cell, then the waveform cells
  * B1        pattern name tables, back screen colour
  * In hi-res each bank has 4 access slots per 8 dots; the cycle patterns in
- * ui_init() give every layer what it needs and leave the CPU two in bank A. */
+ * ui_init() give every layer what it needs and leave the CPU one in bank A. */
 #define VRAM            0x25E00000UL
 #define CRAM            ((volatile uint16_t *)0x25F00000UL)
 #define COLS            88
@@ -23,6 +24,8 @@
 #define WAVE_CHR(deck)  (VRAM + 0x52800 + (deck) * (WAVE_COLS * WAVE_ROWS * 32))
 #define PND_PANEL       (VRAM + 0x60000)
 #define PND_WAVE(deck)  (VRAM + 0x68000 + (deck) * 0x4000)
+#define PND_CURSOR      (VRAM + 0x70000)        /* then a blank page */
+#define SPARE_CELLS     (VRAM + 0x5F800)        /* 2 KB left over in B0 */
 #define BACK_COLOR      (VRAM + 0x7FFFE)
 
 #define WAVE_W          230
@@ -31,6 +34,7 @@
 #define FRAMES_PER_COL  441                     /* waveform column = 10 ms */
 
 #define PAL_WAVE        768                     /* CRAM: 0-255 panels, 256/512 covers */
+#define PAL_CURSOR      784
 #define PAL_THUMBS      128
 
 static const uint16_t deck_x[2] = { UI_DECK_AX, UI_DECK_BX };
@@ -76,9 +80,73 @@ static void s_bevel(int32_t x, int32_t y, int32_t w, int32_t h, uint8_t fill, ui
         s_rect(x + w - 1, y + 1, 1, h - 1, lo);
 }
 
+/* The hover outline is drawn over whatever is there, and the pixels under it
+ * kept in out_save. Anything redrawn beneath it meanwhile goes to out_save
+ * too, so the outline neither flickers nor leaves marks. */
+static struct { int32_t x, y, w, h; } box;      /* w = 0: no outline */
+static uint8_t out_save[2400];
+
+/* Index into out_save of a point inside the outline's box, -1 if not on it. */
+static inline int32_t outline_index(int32_t px, int32_t py)
+{
+        const int32_t x = px - box.x, y = py - box.y;
+        if (y < 2) return y * box.w + x;
+        if (y >= box.h - 2) return (y - box.h + 4) * box.w + x;
+        if (x < 2) return 4 * box.w + (y - 2) * 4 + x;
+        if (x >= box.w - 2) return 4 * box.w + (y - 2) * 4 + x - box.w + 4;
+        return -1;
+}
+
+static void outline_paint(uint8_t mode, uint8_t c)      /* 0 restore, 1 save and draw, 2 draw */
+{
+        for (int32_t y = 0; y < box.h; y++) {
+                const bool edge = y < 2 || y >= box.h - 2;
+                for (int32_t x = 0; x < box.w; x++) {
+                        if (!edge && x == 2) x = box.w - 2;
+                        volatile uint8_t *p = panel_px(box.x + x, box.y + y);
+                        uint8_t *save = &out_save[outline_index(box.x + x, box.y + y)];
+                        if (mode == 1) *save = *p;
+                        *p = (mode == 0) ? *save : c;
+                }
+        }
+}
+
+static void outline_set(const ui_control_t *ctl, bool pressed)
+{
+        static const ui_control_t *shown;
+        static bool shown_pressed;
+        const uint8_t c = pressed ? C_OR : C_WHITE;
+
+        if (ctl == shown && pressed == shown_pressed) return;
+        if (ctl == shown) {
+                if (shown != NULL) outline_paint(2, c);
+        } else {
+                if (shown != NULL) outline_paint(0, 0);
+                box.w = 0;
+                if (ctl != NULL) {
+                        box.x = ctl->x; box.y = ctl->y; box.w = ctl->w; box.h = ctl->h;
+                        outline_paint(1, c);
+                }
+        }
+        shown = ctl;
+        shown_pressed = pressed;
+}
+
 static void s_show(int32_t x, int32_t y)
 {
         const uint8_t *s = surf;
+
+        if (box.w != 0 && x < box.x + box.w && x + sw > box.x && y < box.y + box.h && y + sh > box.y) {
+                for (int32_t j = y; j < y + sh; j++) {
+                        for (int32_t i = x; i < x + sw; i++, s++) {
+                                const bool in = i >= box.x && i < box.x + box.w && j >= box.y && j < box.y + box.h;
+                                const int32_t k = in ? outline_index(i, j) : -1;
+                                if (k >= 0) out_save[k] = *s;
+                                else *(volatile uint8_t *)panel_px(i, j) = *s;
+                        }
+                }
+                return;
+        }
         for (int32_t j = 0; j < sh; j++) {
                 int32_t i = 0;
                 while (i < sw) {
@@ -640,19 +708,18 @@ static void list_row(const ui_state_t *s, uint32_t row, uint32_t idx)
 static void library_draw(const ui_state_t *s)
 {
         static uint32_t top, sel = UINT32_MAX;
+        const uint32_t new_top = s->top;
         static const trackdb_record_t *on[2];
         static uint8_t dirty = ALL_ROWS;
-        const uint32_t old_top = top;
 
-        if (s->sel < top) top = s->sel;
-        if (s->sel >= top + UI_LIST_ROWS) top = s->sel - UI_LIST_ROWS + 1;
-        if (top != old_top || s->deck[0]->track != on[0] || s->deck[1]->track != on[1]) {
+        if (new_top != top || s->deck[0]->track != on[0] || s->deck[1]->track != on[1]) {
                 dirty = ALL_ROWS;
+                top = new_top;
                 on[0] = s->deck[0]->track;
                 on[1] = s->deck[1]->track;
         } else if (s->sel != sel) {
                 if (sel - top < UI_LIST_ROWS) dirty |= (uint8_t)(1 << (sel - top));
-                dirty |= (uint8_t)(1 << (s->sel - top));
+                if (s->sel - top < UI_LIST_ROWS) dirty |= (uint8_t)(1 << (s->sel - top));
         }
         sel = s->sel;
         if (dirty == ALL_ROWS) {                    /* scroll bar */
@@ -729,9 +796,68 @@ static void top_bar(const ui_state_t *s, uint32_t tick, uint32_t level)
         }
 }
 
+static void volume_draw(uint8_t deck, uint8_t v)
+{
+        s_begin(13, 150, C_CH2);
+        for (int32_t ty = 3; ty < 147; ty += 8) {
+                s_rect(0, ty, 2, 2, C_CH4);
+                s_rect(11, ty, 2, 2, C_CH4);
+        }
+        s_rect(5, 0, 3, 150, C_SHADOW);
+        s_bevel(1, v, 11, 10, C_CH5, C_WHITE, C_CH3);
+        s_rect(2, v + 4, 9, 2, C_SHADOW);
+        s_show(UI_MIXER_X + (deck ? 81 : 46), UI_DECK_Y + 20);
+}
+
+/* ------------------------------------------------------------------ controls */
+#define CONTROLS_MAX 112
+static ui_control_t controls[CONTROLS_MAX];
+static uint32_t ncontrols;
+
+static void control(uint8_t action, uint8_t deck, uint8_t arg, int32_t x, int32_t y, int32_t w, int32_t h,
+    const char *name)
+{
+        assert(ncontrols < CONTROLS_MAX);
+        controls[ncontrols++] = (ui_control_t){ action, deck, arg, (int16_t)x, (int16_t)y, (int16_t)w, (int16_t)h, name };
+}
+
+static void controls_init(void)
+{
+        for (uint8_t d = 0; d < 2; d++) {
+                const int32_t x = deck_x[d], y = UI_DECK_Y;
+                control(UI_FOCUS, d, 0, x + 240, y + 3, 17, 20, NULL);
+                control(UI_SEEK, d, 0, x + 4, y + 172, 232, 24, NULL);
+                control(UI_TEMPO, d, 0, x + 241, y + 68, 15, 120, NULL);
+                control(UI_CUE, d, 0, x + 4, y + 200, 24, 18, NULL);
+                control(UI_CUE_PLAY, d, 0, x + 4, y + 221, 24, 18, NULL);
+                control(UI_PLAY, d, 0, x + 31, y + 200, 26, 39, NULL);
+                control(UI_SYNC, d, 0, x + 60, y + 200, 30, 18, NULL);
+                control(UI_MASTER, d, 0, x + 60, y + 221, 30, 18, NULL);
+                for (uint8_t i = 0; i < 8; i++) control(UI_HOTCUE, d, i, x + 93 + i * 18, y + 200, 17, 18, NULL);
+                control(UI_VOLUME, d, 0, UI_MIXER_X + (d ? 81 : 46), y + 20, 13, 150, NULL);
+        }
+        control(UI_XFADE, 0, 0, UI_MIXER_X + 34, UI_DECK_Y + 220, 73, 12, NULL);
+        for (uint8_t r = 0; r < UI_LIST_ROWS; r++) {
+                control(UI_ROW, 0, r, UI_LIST_X, UI_LIST_Y + r * 14, UI_LIST_W, 14, NULL);
+        }
+        control(UI_SCROLL, 0, 0, 677, UI_LIST_Y, 6, UI_LIST_ROWS * 14, NULL);
+        for (uint32_t i = 0; i < sizeof(ui_later) / sizeof(ui_later[0]); i++) {
+                control(UI_LATER, 0, 0, ui_later[i].x, ui_later[i].y, ui_later[i].w, ui_later[i].h, ui_later[i].name);
+        }
+}
+
+const ui_control_t *ui_hit(int32_t x, int32_t y)
+{
+        for (uint32_t i = 0; i < ncontrols; i++) {
+                const ui_control_t *c = &controls[i];
+                if (x >= c->x && x < c->x + c->w && y >= c->y && y < c->y + c->h) return c;
+        }
+        return NULL;
+}
+
 void ui_update(const ui_state_t *s)
 {
-        static uint8_t xfade = 255;
+        static uint8_t xfade = 255, volume[2] = { 255, 255 };
         static uint32_t tick;
 
         tick++;
@@ -742,6 +868,15 @@ void ui_update(const ui_state_t *s)
         const uint32_t lb = deck_draw(s, 1, tick);
         top_bar(s, tick, la > lb ? la : lb);
         library_draw(s);
+
+        for (uint8_t d = 0; d < 2; d++) {
+                if (s->volume[d] != volume[d]) volume_draw(d, volume[d] = s->volume[d]);
+        }
+        outline_set(s->hover, s->pressed);
+        if (new_frame) {
+                vdp2_scrn_scroll_x_set(VDP2_SCRN_NBG3, (fix16_t)((-s->cursor_x & 1023) << 16));
+                vdp2_scrn_scroll_y_set(VDP2_SCRN_NBG3, (fix16_t)((-s->cursor_y & 1023) << 16));
+        }
 
         if (s->xfade != xfade) {
                 xfade = s->xfade;
@@ -765,6 +900,25 @@ void ui_video_init(void)
         vdp2_scrn_back_color_set(BACK_COLOR, RGB1555(1, 2, 2, 2));
         vdp2_tvmd_display_set();
 }
+
+static const char cursor_art[16][17] = {
+        "#               ",
+        "##              ",
+        "#.#             ",
+        "#..#            ",
+        "#...#           ",
+        "#....#          ",
+        "#.....#         ",
+        "#......#        ",
+        "#.......#       ",
+        "#........#      ",
+        "#.....#####     ",
+        "#..#..#         ",
+        "#.# #..#        ",
+        "##  #..#        ",
+        "#    #..#       ",
+        "      ##        "
+};
 
 bool ui_init(const void *ui_bin)
 {
@@ -807,6 +961,33 @@ bool ui_init(const void *ui_bin)
                         pnd[(cx >> 6) * 4096 + cy * 64 + (cx & 63)] = v;
                 }
         }
+        /* Cursor layer: 2x2 cells in the corner of a 1024x1024 map that is
+         * otherwise blank; moving the cursor is scrolling the map. Its cells
+         * must be in a bank with a free slot at T3, and the panels fill those
+         * banks, so the first three panel cells (a corner of the rack ear,
+         * never redrawn) move to the spare space in B0. */
+        for (uint32_t i = 0; i < 3; i++) {
+                const uint32_t *c = cells + map[i] * 16;
+                for (uint32_t k = 0; k < 16; k++) ((volatile uint32_t *)SPARE_CELLS)[i * 16 + k] = c[k];
+                pnd[i] = (SPARE_CELLS - VRAM) / 32 + i * 2;
+        }
+        for (uint32_t cell = 0; cell < 6; cell++) {
+                for (uint32_t y = 0; y < 8; y++) {
+                        uint32_t w = 0;
+                        for (uint32_t x = 0; x < 8; x++) {
+                                const char p = cell < 4 ? cursor_art[(cell >> 1) * 8 + y][(cell & 1) * 8 + x] : ' ';
+                                w = (w << 4) | (p == '#' ? 1 : p == '.' ? 2 : 0);
+                        }
+                        ((volatile uint32_t *)VRAM)[cell * 8 + y] = w;
+                }
+        }
+        CRAM[PAL_CURSOR + 1] = pal[C_SHADOW];
+        CRAM[PAL_CURSOR + 2] = pal[C_WHITE];
+        volatile uint32_t *cur = (volatile uint32_t *)PND_CURSOR;
+        for (uint32_t i = 0; i < 2 * 4096; i++) {
+                const uint32_t cell = i == 0 ? 0 : i == 1 ? 1 : i == 64 ? 2 : i == 65 ? 3 : 4;
+                cur[i] = ((PAL_CURSOR / 16) << 16) | cell;
+        }
         /* Waveform rings: cells stored column by column */
         for (uint32_t d = 0; d < 2; d++) {
                 volatile uint32_t *w = (volatile uint32_t *)WAVE_CHR(d);
@@ -831,10 +1012,10 @@ bool ui_init(const void *ui_bin)
         const uint32_t c0 = VDP2_VRAM_CYCP_CHPNDR_NBG0;
         #define BANK(a, b, c, d) { .t0 = (a), .t1 = (b), .t2 = (c), .t3 = (d), .t4 = n, .t5 = n, .t6 = n, .t7 = n }
         const vdp2_vram_cycp_t cycp = { .pt = {
-                BANK(c0, c0, cpu, cpu),
-                BANK(c0, c0, cpu, cpu),
+                BANK(c0, c0, cpu, VDP2_VRAM_CYCP_CHPNDR_NBG3),
+                BANK(c0, c0, cpu, n),
                 BANK(c0, c0, VDP2_VRAM_CYCP_CHPNDR_NBG1, VDP2_VRAM_CYCP_CHPNDR_NBG2),
-                BANK(VDP2_VRAM_CYCP_PNDR_NBG0, VDP2_VRAM_CYCP_PNDR_NBG1, VDP2_VRAM_CYCP_PNDR_NBG2, n)
+                BANK(VDP2_VRAM_CYCP_PNDR_NBG0, VDP2_VRAM_CYCP_PNDR_NBG1, VDP2_VRAM_CYCP_PNDR_NBG2, VDP2_VRAM_CYCP_PNDR_NBG3)
         } };
         #undef BANK
         vdp2_vram_cycp_set(&cycp);
@@ -857,6 +1038,13 @@ bool ui_init(const void *ui_bin)
                 vdp2_scrn_cell_format_set(&f, &wm);
                 vdp2_scrn_scroll_y_set(f.scroll_screen, 0);
         }
+        const vdp2_scrn_normal_map_t cm = { .plane_a = PND_CURSOR, .plane_b = PND_CURSOR + 0x4000,
+                .plane_c = PND_CURSOR + 0x4000, .plane_d = PND_CURSOR + 0x4000 };
+        f.scroll_screen = VDP2_SCRN_NBG3;
+        f.cpd_base = VRAM;
+        f.palette_base = (vdp2_cram_t)(CRAM + PAL_CURSOR);
+        vdp2_scrn_cell_format_set(&f, &cm);
+        vdp2_scrn_priority_set(VDP2_SCRN_NBG3, 7);
         vdp2_scrn_scroll_x_set(VDP2_SCRN_NBG0, 0);
         vdp2_scrn_scroll_y_set(VDP2_SCRN_NBG0, 0);
         vdp2_scrn_priority_set(VDP2_SCRN_NBG0, 6);
@@ -873,6 +1061,8 @@ bool ui_init(const void *ui_bin)
         r->wctla = (uint16_t)(0x03 << 8);       /* NBG1: window 0, outside */
         r->wctlb = 0x02;                        /* NBG2: window 0, inside */
 
-        vdp2_scrn_display_set(VDP2_SCRN_DISPTP_NBG0 | VDP2_SCRN_DISP_NBG1 | VDP2_SCRN_DISP_NBG2);
+        vdp2_scrn_display_set(VDP2_SCRN_DISPTP_NBG0 | VDP2_SCRN_DISP_NBG1 | VDP2_SCRN_DISP_NBG2 |
+            VDP2_SCRN_DISPTP_NBG3);
+        controls_init();
         return true;
 }

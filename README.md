@@ -18,6 +18,7 @@ cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md
 | `tools/toolchain/setup-wsl.sh` | Builds the SH-2 GCC + libyaul in WSL |
 | `tools/build-and-run.ps1` | Builds in WSL and launches the result (CLion's Run button) |
 | `tools/run-mednafen.sh` | Launches a disc image in Mednafen with the 4 MB cart |
+| `tools/check_grids.py` | Compares the beatgrids with the kicks in the music |
 | `tools/verify_playback.py` | Checks a Mednafen recording of the self-test build against the track |
 | `tools/mockup/` | UI drawing code: mockup renderer, and `build_ui.py`, which generates the Saturn's panels, palette and fonts at build time |
 | `tracks/overrides.json` | Metadata/cover corrections applied on top of MP3 tags |
@@ -54,34 +55,42 @@ analysis stored inside the MP3s (ID3 `PRIV:TRAKTOR4`). Without it, only the
 
 ## Using it (current build)
 
-Boots into the two-deck screen with tracks 1 and 2 loaded. Pad 1 controls the
-deck whose letter is lit:
+Boots into the two-deck screen with tracks 1 and 2 loaded.
 
-| Button | Does |
+| Pad 1 | Does |
 |---|---|
-| Y | switch deck |
-| A / B | play-pause / back to start |
-| Start | sync tempo to the other deck (tempo only, not phase) |
-| Left/Right, L/R | pitch ±0.1 %, ±1 % |
-| X | pitch 0 |
-| Z + Left/Right | crossfader |
-| Up/Down, C | pick a track, load it |
+| D-pad | moves the cursor; whatever it can click is outlined |
+| C | click; hold to drag a fader |
+| A | start or stop the active deck at its nearest cue point |
+| B | switch the active deck (its letter is lit) |
+| L / R | platter nudge, slower / faster (not while beat sync is on) |
 
+With the cursor: play/pause in place, CUE (stop at the nearest cue), CUP (play
+from it), SYNC, MST (which deck leads), hot cues, the overview strip (jump
+anywhere), tempo, channel faders, crossfader. Click a track to select it, click
+again to load it on the active deck.
+
+**Beat sync** matches the tempo, starts and jumps on the other deck's beat, and
+keeps steering so the beats stay together. Without it, beatmatch by hand with
+the tempo fader and the nudge. It relies on the beatgrids: check them with
+`python tools/check_grids.py`, which compares each grid with the actual kicks.
 How `src/deck.c` plays a track: CD → (background reads, SH-2 DMA) → 2 MB cart
 ring per deck → (ADPCM decode on the SH-2) → work RAM → (SCU DMA) → ring
-buffers in sound RAM → two SCSP slots per deck, which do pitch and level.
+buffers in sound RAM → SCSP slots, which do pitch and level. Each deck has two
+sets of buffers and slots: a jump is prepared in the idle set, then swapped in.
 All of it runs from the VBlank interrupt, so slow UI code can't starve it.
 
 ### Automated playback checks
 
 Self-test builds play a fixed script; record them in Mednafen and compare with
 a reference decode. 1 = one deck (pitch, seek, pause), 2 = two decks
-(crossfader, sync, mix). 3 presses buttons on a schedule; check its end state
+(crossfader, mix, beat sync: how many ms the beats are apart). 4 = loading tracks
+on B while A plays, timings in the status bar. 3 presses buttons on a schedule; check its end state
 by eye (see `pad_script()` in `src/main.c`).
 
 ```bash
 cmake --preset saturn-debug -B build/selftest2 -DKRETSA_SELFTEST=2 && cmake --build build/selftest2
-mednafen -ss.cart extram4 -sound.volume 0 -soundrecord rec.wav build/selftest2/kretsa.cue   # ~45 s (~70 s for 1), then quit
+mednafen -ss.cart extram4 -sound.volume 0 -soundrecord rec.wav build/selftest2/kretsa.cue   # ~75 s, then quit
 python3 tools/verify_playback.py rec.wav library/TRACKS/T000.ADP --deck-b library/TRACKS/T001.ADP   # no --deck-b for 1
 ```
 
