@@ -1,0 +1,16 @@
+# Music is copyrighted and large: keep it out of the repo
+source-tracks/
+*.mp3
+*.wav
+
+# Copyrighted cover art pulled for the library
+tracks/covers/
+
+# Generated
+build/
+library/
+cmake-build-*/
+__pycache__/
+
+# Local Mednafen location for tools/run-mednafen.sh
+.mednafen-path

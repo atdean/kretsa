@@ -1,0 +1,7 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="Kretsa (Mednafen)" type="CMakeRunConfiguration" factoryName="Application" PROGRAM_PARAMS="cmake-build-saturn-debug/kretsa.cue" REDIRECT_INPUT="false" ELEVATE="false" USE_EXTERNAL_CONSOLE="false" EMULATE_TERMINAL="false" WORKING_DIR="file://$PROJECT_DIR$" PASS_PARENT_ENVS_2="true" PROJECT_NAME="kretsa" TARGET_NAME="kretsa_disc" CONFIG_NAME="saturn-debug" RUN_PATH="$PROJECT_DIR$/tools/run-mednafen.sh">
+    <method v="2">
+      <option name="com.jetbrains.cidr.execution.CidrBuildBeforeRunTaskProvider$BuildBeforeRunTask" enabled="true" />
+    </method>
+  </configuration>
+</component>

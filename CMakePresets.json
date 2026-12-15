@@ -1,0 +1,26 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 26, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "saturn-debug",
+      "displayName": "Saturn Debug (WSL)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/cmake-build-saturn-debug",
+      "toolchainFile": "${sourceDir}/cmake/sh2-yaul-toolchain.cmake",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" },
+      "vendor": { "jetbrains.com/clion": { "toolchain": "WSL" } }
+    },
+    {
+      "name": "saturn-release",
+      "displayName": "Saturn Release (WSL)",
+      "inherits": "saturn-debug",
+      "binaryDir": "${sourceDir}/cmake-build-saturn-release",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "saturn-debug", "configurePreset": "saturn-debug" },
+    { "name": "saturn-release", "configurePreset": "saturn-release" }
+  ]
+}

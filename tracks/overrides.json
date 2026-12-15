@@ -1,0 +1,27 @@
+{
+  "_about": "Per-file corrections applied on top of the MP3 tags by tools/trackconv.py. Source files are never modified. 'cover' paths are relative to this file; tracks/covers is git-ignored (copyrighted art).",
+  "02-fractions-fallback.mp3": {
+    "_source": "Discogs release 34234024 (Echoes, Midnight Mana MM-002, 2025, various artists 12\"). Cover: iamrouge.bandcamp.com/album/echoes",
+    "album_artist": "Various",
+    "catalog": "MM-002",
+    "track_total": 4,
+    "discogs": "https://www.discogs.com/release/34234024",
+    "cover": "covers/echoes-mm002.jpg"
+  },
+  "02.Charlotte De Witte - Kali.mp3": {
+    "_source": "KNTXT015, 4 tracks (Satori, Kali, Universal Consciousness, Ahimsa); Bandcamp release date 27 Apr 2022. Cover: charlottedewittemusic.bandcamp.com/album/universal-consciousness-ep. Discogs page not found by search.",
+    "album_artist": "Charlotte De Witte",
+    "label": "KNTXT",
+    "catalog": "KNTXT015",
+    "track_total": 4,
+    "cover": "covers/universal-consciousness-kntxt015.jpg"
+  },
+  "03-blame_the_mono-conepusher.mp3": {
+    "_source": "Taapion Records TPN020, B1 of 4. Bandcamp release date 6 Jan 2023, so the tag's 2023 is right. Cover: blamethemono.bandcamp.com/track/conepusher",
+    "album_artist": "Blame The Mono",
+    "artist": "Blame The Mono",
+    "label": "Taapion Records",
+    "catalog": "TPN020",
+    "cover": "covers/sustain-the-rigour-tpn020.jpg"
+  }
+}
