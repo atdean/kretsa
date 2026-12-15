@@ -137,6 +137,42 @@ static void __unused knobs_set(uint8_t i)
         }
 }
 
+/* ------------------------------------------------------------------ effects
+ * Each effect remembers its knobs, per deck. */
+#define FX_MAX 8
+static int8_t fx_knobs[2][FX_MAX][FX_KNOBS];
+
+static void fx_show(uint8_t i, uint8_t type)
+{
+        ui.fx_type[i] = type;
+        memcpy(ui.fx_knob[i], fx_knobs[i][type], FX_KNOBS);
+        for (uint8_t k = 0; k < FX_KNOBS; k++) fx_knob(i, k, fx_knobs[i][type][k]);
+        fx_select(i, type);
+}
+
+static void __unused fx_turn(uint8_t i, uint8_t k, int8_t v)
+{
+        fx_knobs[i][ui.fx_type[i]][k] = ui.fx_knob[i][k] = v;
+        fx_knob(i, k, v);
+}
+
+static void __unused fx_onoff(uint8_t i, bool on)
+{
+        ui.fx_on[i] = on;
+        fx_switch(i, on);
+}
+
+static void fx_setup(void)
+{
+        assert(fx_count() <= FX_MAX);
+        for (uint8_t i = 0; i < 2; i++) {
+                for (uint8_t t = 0; t < fx_count(); t++) {
+                        for (uint8_t k = 0; k < FX_KNOBS; k++) fx_knobs[i][t][k] = fx_knob_start(t, k);
+                }
+                fx_show(i, i);                     /* ECHO, REVERB */
+        }
+}
+
 /* ------------------------------------------------------------------ messages */
 static uint32_t notice_until;
 
@@ -149,6 +185,17 @@ static void __printflike(1, 2) notify(const char *fmt, ...)
         va_end(ap);
         ui_notice(s);
         notice_until = vblanks + 180;
+}
+
+static void __unused fx_notify(uint8_t i, uint8_t k)
+{
+        const char *step = fx_step_name(ui.fx_type[i], k, ui.fx_knob[i][k]);
+        if (step != NULL) {
+                notify("FX%u %s  %s: %s", i + 1, fx_name(ui.fx_type[i]), fx_knob_name(ui.fx_type[i], k), step);
+        } else {
+                notify("FX%u %s  %s: %d %c", i + 1, fx_name(ui.fx_type[i]), fx_knob_name(ui.fx_type[i], k),
+                    (ui.fx_knob[i][k] + 64) * 100 / 128, '%');
+        }
 }
 
 /* Start of the cue, loop or grid marker nearest to where the deck is. */
@@ -456,11 +503,23 @@ static void load_update(void)
  *   eq_script. tools/verify_eq.py compares with the simulated filters.
  * KRETSA_SELFTEST=6, loops: see loop_script; tools/verify_loops.py checks it.
  * KRETSA_SELFTEST=7, jumps: see loop_script; tools/verify_jumps.py checks it.
+ * KRETSA_SELFTEST=8, effects: A plays T000 from 1:00; from 4 s, every 8 s the
+ *   next one in fx_script, switched off again after 5 s. From 68 s one stays on
+ *   while its type, then the echo's time, changes every second.
+ *   tools/verify_fx.py checks it. 9 = the same on deck B.
  * KRETSA_SELFTEST=3 scripts button presses instead: see pad_script().      */
 #if KRETSA_SELFTEST == 5
 static const int8_t eq_script[][4] = {     /* low, mid, hi, filter */
         { 0, 0, 0, 0 }, { -64, 0, 0, 0 }, { 0, -64, 0, 0 }, { 0, 0, -64, 0 }, { 32, -20, 10, 0 },
         { 0, 0, 0, -16 }, { 0, 0, 0, -40 }, { 0, 0, 0, 20 }, { 0, 0, 0, 44 }, { 0, 0, 0, 0 }
+};
+#endif
+
+#if KRETSA_SELFTEST == 8 || KRETSA_SELFTEST == 9
+#define FX_TESTED (KRETSA_SELFTEST - 8)    /* the deck */
+static const struct { uint8_t type; int8_t knob[3]; } fx_script[] = {  /* in the order of tools/dsp/fx.py */
+        { 0, { 32, 0, 0 } }, { 1, { 64, 0, -20 } }, { 2, { 64, 0, 20 } }, { 3, { 64, -16, 24 } },
+        { 4, { 48, 0, 32 } }, { 5, { 10, 0, 16 } }, { 6, { 64, 32, 0 } }, { 7, { 64, -16, 64 } }
 };
 #endif
 
@@ -516,6 +575,22 @@ static void selftest(void)
                 ui.knob[0][UI_HI] = e[2];
                 ui.knob[0][UI_FILTER] = e[3];
                 knobs_set(0);
+        }
+#elif KRETSA_SELFTEST == 8 || KRETSA_SELFTEST == 9
+        if (step < 2 * sizeof(fx_script) / sizeof(fx_script[0]) && t >= 60U * (4 + 8 * (step / 2) + ((step & 1) ? 5 : 0))) {
+                if (step & 1) {
+                        fx_onoff(FX_TESTED, false);
+                } else {
+                        fx_show(FX_TESTED, fx_script[step / 2].type);
+                        for (uint8_t k = 0; k < FX_KNOBS; k++) fx_turn(FX_TESTED, k, fx_script[step / 2].knob[k]);
+                        fx_onoff(FX_TESTED, true);
+                }
+                step++;
+        } else if (step >= 16 && step < 28 && t >= 60U * (68 + step - 16)) {
+                const uint8_t n = (uint8_t)(step++ - 16);
+                if (n < 9) fx_show(FX_TESTED, n & 7);
+                else if (n < 11) fx_turn(FX_TESTED, 1, n == 9 ? -32 : 32);
+                if (n == 0 || n == 11) fx_onoff(FX_TESTED, n == 0);
         }
 #elif KRETSA_SELFTEST == 6 || KRETSA_SELFTEST == 7
         if (step < sizeof(loop_script) / sizeof(loop_script[0]) && t >= 60U * loop_script[step].at) {
@@ -594,7 +669,13 @@ static void pad_script(void)
                 { 1320, 1323, B_C, 294, 99 },           /* A's HI: move it ... */
                 { 1323, 1340, B_C | B_UP, 0, 0 },
                 { 1360, 1363, B_C, 294, 99 }, { 1372, 1375, B_C, 294, 99 },  /* ... and double-click: centred */
-                { 1440, 1443, B_C, 200, 265 },        /* A: loop 4 beats */
+                { 1440, 1443, B_C, 200, 265 },          /* A: loop 4 beats */
+                { 1560, 1563, B_C, 262, 298 },          /* FX1 on (ECHO) */
+                { 1620, 1623, B_C, 510, 298 }, { 1660, 1663, B_C, 510, 298 },   /* FX2: two further, FLANGE */
+                { 1700, 1703, B_C, 671, 298 },          /* on */
+                { 1740, 1743, B_C, 577, 298 },          /* its RATE ... */
+                { 1743, 1758, B_C | B_UP, 0, 0 },       /* ... up */
+                { 1860, 1863, B_C, 60, 298 },           /* FX1: one back, PAN */
         };
         uint16_t now = 0;
         for (uint32_t i = 0; i < sizeof(script) / sizeof(script[0]); i++) {
@@ -735,6 +816,24 @@ static void click(const ui_control_t *c)
                 last_at = vblanks;
                 break;
         }
+        case UI_FX_NAME:
+                fx_show(c->deck, (uint8_t)((ui.fx_type[c->deck] + (c->arg ? 1 : fx_count() - 1)) % fx_count()));
+                notify("FX%u: %s", c->deck + 1, fx_name(ui.fx_type[c->deck]));
+                break;
+        case UI_FX_ON:
+                fx_onoff(c->deck, !ui.fx_on[c->deck]);
+                break;
+        case UI_FX_KNOB: {                         /* double click: where it started */
+                static const ui_control_t *last_fx;
+                static uint32_t last_fx_at;
+                if (last_fx == c && vblanks - last_fx_at < 30) {
+                        fx_turn(c->deck, c->arg, fx_knob_start(ui.fx_type[c->deck], c->arg));
+                }
+                last_fx = c;
+                last_fx_at = vblanks;
+                fx_notify(c->deck, c->arg);
+                break;
+        }
         case UI_ROW: {
                 const uint32_t i = ui.top + c->arg;
                 if (i >= ui.db->count) break;
@@ -789,6 +888,13 @@ static void drag(const ui_control_t *c, int32_t from, int32_t dx, int32_t dy)
                 }
                 break;
         }
+        case UI_FX_KNOB: {
+                const int8_t v = (int8_t)limit(from - dy, -64, 64);
+                if (dy == 0 || v == ui.fx_knob[c->deck][c->arg]) break;
+                fx_turn(c->deck, c->arg, v);
+                fx_notify(c->deck, c->arg);
+                break;
+        }
         case UI_XFADE:
                 xfade_set((uint8_t)limit(from + dx / 2, 0, XFADE_MAX));
                 break;
@@ -832,6 +938,7 @@ static void controls(void)
                             : grabbed->action == UI_SCROLL ? (int32_t)ui.top : xfade;
                         click(grabbed);
                         if (grabbed->action == UI_KNOB) grab_from = ui.knob[grabbed->deck][grabbed->arg];
+                        if (grabbed->action == UI_FX_KNOB) grab_from = ui.fx_knob[grabbed->deck][grabbed->arg];
                 }
         }
         if (!(down & B_C)) grabbed = NULL;
@@ -926,6 +1033,7 @@ int main(void)
                 }
         }
         xfade_set(XFADE_MAX / 2);
+        fx_setup();
 
 #if defined(KRETSA_SELFTEST) && KRETSA_SELFTEST == 2
         deck_seek(&deck_b, 44100 * 60);
@@ -937,7 +1045,15 @@ int main(void)
                 deck_seek(&deck_a, 44100 * 60);
                 xfade_set(0);
         }
-        deck_play(&deck_a);
+        if (KRETSA_SELFTEST == 9) {
+                load_begin(1, track_at(ui.db, 0));
+                while (loading(1)) load_update();
+                deck_seek(&deck_b, 44100 * 60);
+                xfade_set(XFADE_MAX);
+                deck_play(&deck_b);
+        } else {
+                deck_play(&deck_a);
+        }
         if (KRETSA_SELFTEST == 4) {
                 xfade_set(0);
                 sync_on(1);

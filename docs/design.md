@@ -126,8 +126,22 @@ the eight hot cues, from up to half a beat before the cue. They are read once
 both decks have 5 s buffered. A jump to one plays the stored copy while the ring
 refills from where it ends.
 
+The SCSP's DSP runs 128 steps per sample: 92 for both decks' EQ and filter, then
+18 for deck A's effect and 18 for deck B's. The EQ also reads eight taps of each
+deck's 32K-word delay memory, so the effects needn't. An effect only makes what
+is added to the deck's sound, on outputs of its own; `duck` turns the deck down
+where the sum would be louder (and to nothing for FILTER, which replaces it).
+
+Sweeps can't come from coefficients, which the SH-2 could only change 60 times a
+second. Slots 16-19 play 172 Hz "recordings" of the control signals, which the
+SH-2 writes 46 ms ahead from the deck's beat; the slots interpolate between them.
+Their position is kept by the clock and corrected from the slot monitor, taking
+turns with the decks' own checks.
+
+Changing effect: fade to nothing, swap in a program that clears its delay memory,
+then the new program, then fade in. Swapping is safe because nothing is heard.
+
 SCU interrupts go through the BIOS, which doesn't save MACH/MACL. `src/irq.c`
 wraps the handlers; anything that installs another one must do the same.
 
-Not on screen for real yet: headphone cue, FX,
- playlists, search, SD card, CRT mode. They are drawn unlit.
+Not on screen for real yet: headphone cue, playlists, search, SD card, CRT mode. They are drawn unlit.

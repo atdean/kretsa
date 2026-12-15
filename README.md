@@ -20,6 +20,8 @@ cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md
 | `tools/run-mednafen.sh` | Launches a disc image in Mednafen with the 4 MB cart |
 | `tools/check_grids.py` | Compares the beatgrids with the kicks in the music |
 | `tools/dsp/eq.py` | The mixer's EQ and filter: DSP assembler, simulator and tables |
+| `tools/dsp/fx.py` | The effects: their DSP programs, models and knobs; writes the header the build uses |
+| `tools/verify_fx.py` | Checks a recording of the effects self-test against the models |
 | `tools/verify_eq.py` | Checks a recording of the EQ self-test against the simulation |
 | `tools/verify_jumps.py` | Checks a recording of the jump self-test: timing, gaps, beats |
 | `tools/verify_loops.py` | Checks a recording of the loop self-test, joins included |
@@ -87,6 +89,22 @@ changes the running loop, the lit one ends it. Or click IN, then OUT; OUT again
 ends it. Ends snap to the beatgrid. Hot cues that hold a loop (green) start it.
 Jumping out of a loop ends it. The longest loop is 25 seconds.
 
+**Effects:** one per deck, on the FX1 (deck A) and FX2 (deck B) panels. Click the
+left or right half of the name to change it, ON to switch it, and drag the knobs
+(double-click puts one back). Each effect remembers its knobs.
+
+| | Knobs | |
+|---|---|---|
+| ECHO | dry/wet, time, feedback | ping-pong, 1/4 to 3/4 beat; rings out when switched off. Below 121 BPM the longest don't fit in the delay memory and play at half the time |
+| REVERB | dry/wet, tone, time | rings out too |
+| PHASER, FLANGE | dry/wet, rate, feedback | sweeps last a number of beats |
+| CHORUS | dry/wet, rate, depth | |
+| FILTER | cutoff, rate, resonance | 24 dB/octave low-pass; RATE all the way down = no sweep. FLT does nothing meanwhile |
+| GATE | depth, rate, shape | chops on the beat |
+| PAN | depth, rate, width | left and right on the beat |
+
+Times and sweeps follow the deck's tempo and beatgrid.
+
 Click a track to select it, click again to load it on the active deck.
 
 **Beat sync** matches the tempo, starts and jumps on the other deck's beat, and
@@ -96,8 +114,9 @@ the tempo fader and the nudge. It relies on the beatgrids: check them with
 How `src/deck.c` plays a track: CD → (background reads, SH-2 DMA) → 1.5 MB
 cart ring per deck → (ADPCM decode on the SH-2) → work RAM → (SCU DMA) → ring
 buffers in sound RAM → SCSP slots, which do pitch and level → the SCSP's DSP,
-which runs the EQ and filter (`tools/dsp/eq.py` assembles and simulates its
-program; `--check` prints the frequency response). Each deck has two
+which runs the EQ, filter and effects (`tools/dsp/eq.py` and `fx.py` assemble and
+simulate its programs; `--check` prints the frequency response, or compares each
+effect with its model). Each deck has two
 sets of buffers and slots: a jump is prepared in the idle set, then swapped in.
 
 Loading is in the background too. The new track's first two seconds are read
@@ -113,9 +132,9 @@ a reference decode. 1 = one deck (pitch, seek, pause), 2 = two decks
 (crossfader, mix, beat sync: how many ms the beats are apart). 4 = loading tracks
 on B while both play (check it with `tools/verify_loading.py`), timings in the
 status bar. 5 = EQ and filter (`tools/verify_eq.py`), 6 = loops (`tools/verify_loops.py`,
-3 minutes of recording), 7 = jumps (`tools/verify_jumps.py`). 1, 2, 4, 6 and 7
-bypass the EQ so
-that samples can be compared exactly. 3 presses buttons on a schedule; check its end state
+205 s of recording), 7 = jumps (`tools/verify_jumps.py`),
+8 and 9 = effects on deck A and B (`tools/verify_fx.py`, 95 s). 1, 2, 4, 6 and 7
+bypass the DSP so that samples can be compared exactly. 3 presses buttons on a schedule; check its end state
 by eye (see `pad_script()` in `src/main.c`).
 
 ```bash

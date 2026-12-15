@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "dsp.h"
 #include "ui.h"
 #include "ui_gen.h"
 
@@ -881,8 +882,46 @@ static void kill_draw(uint8_t deck, uint8_t k, bool on)
         s_show(UI_MIXER_X + (deck ? 113 : 24), knob_y(k) + 4);
 }
 
+/* ------------------------------------------------------------------ effects */
+static int32_t fx_knob_x(uint8_t deck, uint8_t k) { return deck_x[deck] + 104 + k * 46; }       /* centres */
+
+static void fx_name_draw(uint8_t deck, uint8_t type, bool on)
+{
+        const char *name = fx_name(type);
+        s_begin(54, 14, C_LCD_BG);
+        s_text(&BIG, (54 - text_width(&BIG, name)) / 2, 0, name, on ? C_LCD_ON : C_OR_MID);
+        for (int32_t i = 0; i < 3; i++) {                /* arrows: the effect before, the next */
+                s_rect(i, 6 - i, 1, 2 * i + 1, C_OR_MID);
+                s_rect(53 - i, 6 - i, 1, 2 * i + 1, C_OR_MID);
+        }
+        s_show(deck_x[deck] + 36, UI_FX_Y + 9);
+}
+
+static void fx_knob_draw(uint8_t deck, uint8_t k, int8_t v)
+{
+        const uint8_t *f = ui_knob_up[(v + 64) * (UI_KNOB_FRAMES - 1) / 128];
+        s_begin(UI_KNOB_W, UI_KNOB_H, 0);
+        for (uint32_t i = 0; i < UI_KNOB_W * UI_KNOB_H; i++) surf[i] = (deck && f[i] == C_OR) ? C_BLUE : f[i];
+        s_show(fx_knob_x(deck, k) - 11, UI_FX_Y + 3);
+}
+
+static void fx_draw(const ui_state_t *s, uint8_t d)
+{
+        static struct { uint8_t type, on; int8_t knob[3]; } shown[2] = { { 255, 2, { 127, 127, 127 } }, { 255, 2, { 127, 127, 127 } } };
+        const bool type = shown[d].type != s->fx_type[d], on = shown[d].on != s->fx_on[d];
+
+        if (type || on) fx_name_draw(d, s->fx_type[d], s->fx_on[d]);
+        if (on) button(deck_x[d] + 232, UI_FX_Y + 7, 25, 18, "ON", s->fx_on[d] ? (d ? B_BLUE : B_ON) : B_OFF);
+        for (uint8_t k = 0; k < 3; k++) {
+                if (type) label(&CAPS, fx_knob_x(d, k) + 12, UI_FX_Y + 13, 23, fx_knob_name(s->fx_type[d], k), C_TDIM, C_CH2);
+                if (shown[d].knob[k] != s->fx_knob[d][k]) fx_knob_draw(d, k, shown[d].knob[k] = s->fx_knob[d][k]);
+        }
+        shown[d].type = s->fx_type[d];
+        shown[d].on = s->fx_on[d];
+}
+
 /* ------------------------------------------------------------------ controls */
-#define CONTROLS_MAX 128
+#define CONTROLS_MAX 144
 static ui_control_t controls[CONTROLS_MAX];
 static uint32_t ncontrols;
 
@@ -911,6 +950,10 @@ static void controls_init(void)
                             x + ui_loop_button[k].x, y + 221, ui_loop_button[k].w, 18, NULL);
                 }
                 control(UI_VOLUME, d, 0, UI_MIXER_X + (d ? 81 : 46), y + 20, 13, 150, NULL);
+                control(UI_FX_NAME, d, 0, x + 34, UI_FX_Y + 5, 29, 22, NULL);
+                control(UI_FX_NAME, d, 1, x + 63, UI_FX_Y + 5, 30, 22, NULL);
+                for (uint8_t k = 0; k < 3; k++) control(UI_FX_KNOB, d, k, fx_knob_x(d, k) - 11, UI_FX_Y + 3, 23, 26, NULL);
+                control(UI_FX_ON, d, 0, x + 232, UI_FX_Y + 7, 25, 18, NULL);
                 for (uint8_t k = 0; k < UI_KNOBS; k++) {
                         control(UI_KNOB, d, k, knob_x(d) - 11, knob_y(k) - 12, 23, 25, NULL);
                         if (k >= UI_HI && k <= UI_LOW) {
@@ -955,6 +998,7 @@ void ui_update(const ui_state_t *s)
         static int8_t knob[2][UI_KNOBS];
         static bool kill[2][UI_KNOBS];
         for (uint8_t d = 0; d < 2; d++) {
+                fx_draw(s, d);
                 if (s->volume[d] != volume[d]) volume_draw(d, volume[d] = s->volume[d]);
                 for (uint8_t k = 0; k < UI_KNOBS; k++) {
                         if (s->knob[d][k] != knob[d][k]) knob_draw(d, k, knob[d][k] = s->knob[d][k]);

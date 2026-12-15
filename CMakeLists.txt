@@ -48,12 +48,12 @@ add_custom_command(
     COMMENT "Drawing the UI panels"
     VERBATIM)
 
-# The EQ and filter run on the sound chip's DSP; this assembles their program.
+# EQ, filter and effects run on the sound chip's DSP; this assembles their programs.
 add_custom_command(
-    OUTPUT "${ui_dir}/dsp_eq.h"
-    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/dsp/eq.py" "${ui_dir}"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/dsp/eq.py"
-    COMMENT "Assembling the EQ's DSP program"
+    OUTPUT "${ui_dir}/dsp_gen.h"
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/dsp/fx.py" "${ui_dir}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/dsp/eq.py" "${CMAKE_CURRENT_SOURCE_DIR}/tools/dsp/fx.py"
+    COMMENT "Assembling the DSP programs"
     VERBATIM)
 
 add_executable(kretsa
@@ -64,11 +64,11 @@ add_executable(kretsa
     src/ui.c
     src/bench.c
     "${ui_dir}/ui_gen.h"
-    "${ui_dir}/dsp_eq.h"
+    "${ui_dir}/dsp_gen.h"
 )
 target_include_directories(kretsa PRIVATE src "${ui_dir}")
 # The ADPCM decoder runs in the VBlank interrupt for both decks: always optimise it.
-set_source_files_properties(src/deck.c src/ui.c PROPERTIES COMPILE_OPTIONS "-O2")
+set_source_files_properties(src/deck.c src/dsp.c src/ui.c PROPERTIES COMPILE_OPTIONS "-O2")
 if(KRETSA_BENCH)
     target_compile_definitions(kretsa PRIVATE KRETSA_BENCH)
 endif()

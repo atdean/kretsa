@@ -108,10 +108,6 @@ def mixer(x, w=140):
 # (name, x, y, w, h). The cursor highlights these; clicking says 'not yet'.
 def later_controls():
     out = []
-    for x in (XA, XB):
-        for i in range(3):
-            out.append(('Effects', x + 104 + i * 46 - 11, m.FX_Y + 4, 22, 24))
-        out.append(('Effects', x + 232, m.FX_Y + 7, 25, 18))
     for x in (XM + 4, XM + 102):
         out.append(('Headphone cue', x, m.DECK_Y + 192, 34, 18))
     out += [('Master volume', XM + 2, m.FX_Y + 4, 22, 24), ('Headphone cue', XM + 46, m.FX_Y + 4, 22, 24),
@@ -129,13 +125,13 @@ def later_controls():
 KNOB_W, KNOB_H, KNOB_FRAMES = 23, 26, 33
 
 
-def knob_frames():
+def knob_frames(bipolar):
     """The knob at 33 positions. Drawn with deck A's arc colour; src/ui.c swaps
-    in deck B's."""
+    in deck B's. bipolar: lit from the middle, else from the left."""
     keep, out = bytes(cv.px), []
     for i in range(KNOB_FRAMES):
         cv.rect(0, 0, KNOB_W, KNOB_H, 'ch2')
-        m.knob(11, 12, i / (KNOB_FRAMES - 1), bipolar=True, arc='or')
+        m.knob(11, 12, i / (KNOB_FRAMES - 1), bipolar=bipolar, arc='or')
         out.append(b''.join(bytes(cv.px[y * m.W:y * m.W + KNOB_W]) for y in range(KNOB_H)))
     cv.px[:] = keep
     return out
@@ -212,7 +208,7 @@ def main():
     top_bar()
     deck(XA); mixer(XM); deck(XB)
     for x, n in ((XA, 1), (XB, 2)):
-        m.fx_unit(x, n, '', [('D/W', 0), ('RATE', 0), ('FDBK', 0)], False)
+        m.fx_unit(x, n, '', [('', 0)] * 3, False)
     m.master_section(XM)
     m.button(XM + 104, m.FX_Y + 7, 32, 18, 'SPLIT', 'off')
     lx, ly, lw, xs = library()
@@ -243,7 +239,7 @@ def main():
     defs = dict(UI_DECK_AX=XA, UI_DECK_BX=XB, UI_DECK_Y=m.DECK_Y, UI_MIXER_X=XM, UI_LIST_X=lx,
                 UI_LIST_Y=ly, UI_LIST_W=lw, UI_CLOCK_X=m.EAR + 152 + fonts.width(fonts.CAPS, 'MASTER') + 1 + 6 + 74,
                 UI_MASTER_X=m.EAR + 152 + fonts.width(fonts.CAPS, 'MASTER') + 1 + 6,
-                UI_TOP_Y=4, UI_METER_X=METER_X)
+                UI_TOP_Y=4, UI_METER_X=METER_X, UI_FX_Y=m.FX_Y)
     h += [f'#define {k} {v}' for k, v in defs.items()]
     h.append(f'static const uint16_t ui_led_x[{len(LED_X)}] = {{ ' + ', '.join(map(str, LED_X)) + ' };')
     h.append(f'static const uint16_t ui_list_col[{len(xs)}] = {{ ' + ', '.join(map(str, xs)) + ' };')
@@ -254,11 +250,10 @@ def main():
           f'static const struct {{ const char *name; int16_t x, y, w, h; }} ui_later[{len(later)}] = {{']
     h += [f'        {{ "{n}", {x}, {y}, {w}, {ht} }},' for n, x, y, w, ht in later]
     h.append('};')
-    h += ['', f'#define UI_KNOB_W {KNOB_W}', f'#define UI_KNOB_H {KNOB_H}', f'#define UI_KNOB_FRAMES {KNOB_FRAMES}',
-          'static const uint8_t ui_knob[UI_KNOB_FRAMES][UI_KNOB_W * UI_KNOB_H] = {']
-    for f in knob_frames():
-        h.append('        { ' + ','.join(map(str, f)) + ' },')
-    h.append('};')
+    h += ['', f'#define UI_KNOB_W {KNOB_W}', f'#define UI_KNOB_H {KNOB_H}', f'#define UI_KNOB_FRAMES {KNOB_FRAMES}']
+    for name, bipolar in (('ui_knob', True), ('ui_knob_up', False)):
+        h.append(f'static const uint8_t {name}[UI_KNOB_FRAMES][UI_KNOB_W * UI_KNOB_H] = {{')
+        h += ['        { ' + ','.join(map(str, f)) + ' },' for f in knob_frames(bipolar)] + ['};']
     h += ['', '/* Bitmap fonts, ASCII 0x20-0x7F (0x7F = middle dot), MSB = leftmost pixel */',
           'typedef struct { uint8_t w; uint8_t row[14]; } ui_glyph_t;']
     for name, font, r in (('font_caps', fonts.CAPS, 7), ('font_text', fonts.TEXT, 8), ('font_big', fonts.BIG, 14)):

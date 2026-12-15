@@ -39,6 +39,7 @@ static void stream_service(deck_t *const decks[], uint32_t count);
 static void deck_stream(deck_t *d, uint32_t blocks);
 static void cd_job_cancel(void);
 static void launch(deck_t *d);
+static void beat_now(const deck_t *d, dsp_beat_t *b);
 static void file_remove(const cd_file_t *f);
 
 static volatile uint8_t cd_lock;           /* main program is using the CD block */
@@ -99,13 +100,6 @@ static uint32_t frames_per_vblank(uint16_t pw)
         return (pw & 0x7800) ? inc >> 1 : inc;        /* OCT is 0 or -1 */
 }
 
-/* The four DSP channels come back through the effect-return half of slots
- * 0-3's level/pan word, whatever those slots themselves play. */
-static uint16_t __unused effect_return(uint8_t slot)
-{
-        return slot < 4 ? (7 << 5) | ((slot & 1) ? PAN_HARD_RIGHT : PAN_HARD_LEFT) : 0;
-}
-
 /* Through the EQ: no direct sound, full send to one DSP input. With
  * DECK_DIRECT (the engine's self-tests compare exact samples), past it. */
 static void slot_setup(uint8_t slot, uint32_t sa, uint8_t pan, uint8_t input)
@@ -129,7 +123,7 @@ static void slot_setup(uint8_t slot, uint32_t sa, uint8_t pan, uint8_t input)
 #else
         (void)pan;
         scsp_slot_word_set(slot, SCSP_SLOT_WORD_ISEL, (uint16_t)(input << 3) | 7);
-        scsp_slot_word_set(slot, SCSP_SLOT_WORD_PAN, effect_return(slot));
+        scsp_slot_word_set(slot, SCSP_SLOT_WORD_PAN, dsp_return_word(slot));
 #endif
 }
 
@@ -697,11 +691,12 @@ volatile uint32_t deck_vblanks;
  * selects, CA reads), and CA only follows a new MSLC after the next sample.
  * Reading straight after switching returns the OTHER deck's position, so each
  * VBlank handles one deck and then selects the next: the value has a whole
- * frame to settle. With two decks each is checked every 33 ms; a segment
- * lasts 93 ms (86 ms at +8 %). */
+ * frame to settle. With two decks each is checked every 33 ms, or 50 when the
+ * effects want a turn; a segment lasts 93 ms (86 ms at +8 %). */
 void decks_service(deck_t *const decks[], uint32_t count)
 {
-        static uint8_t monitored;
+        static uint8_t monitored, other = 0xFF;    /* other: a slot of the effects, this time */
+        static uint32_t checked[2];
         const uint16_t t0 = cpu_frt_count_get();
         deck_t * const d = decks[monitored];
 
@@ -720,13 +715,17 @@ void decks_service(deck_t *const decks[], uint32_t count)
                         decks[i]->pos = to;
                 }
         }
-        if (d->feeding && deck_vblanks - d->start_vblank >= 2) {
+        if (other != 0xFF) {
+                dsp_monitor(scsp_ca_get());
+        } else if (d->feeding && deck_vblanks - d->start_vblank >= 2) {
                 const uint8_t seg = scsp_ca_get() & (DECK_SEGS - 1);
                 if (seg != d->play_seg) {
-                        /* It entered this segment within the last two VBlanks:
+                        /* It entered this segment since it was last checked:
                          * hold the running clock to that. */
                         const uint32_t lo = d->seg_frame[seg];
-                        const int32_t most = (int32_t)(d->pos_inc >> 15) + 64;
+                        uint32_t since = deck_vblanks - checked[monitored];
+                        if (since > 4) since = 4;
+                        const int32_t most = (int32_t)((d->pos_inc >> 8) * since >> 8) + 64;
                         int32_t in = (int32_t)(d->pos - lo);
                         if (d->loop.on) {          /* one of them may have wrapped */
                                 const int32_t len = (int32_t)(d->loop.end - d->loop.start);
@@ -742,9 +741,15 @@ void decks_service(deck_t *const decks[], uint32_t count)
                 }
                 deck_service(d);
         }
-        dsp_service();
-        monitored = (monitored + 1) % count;
-        scsp_mslc_set(decks[monitored]->slot[decks[monitored]->bank][0]);
+        if (other == 0xFF) checked[monitored] = deck_vblanks;
+        dsp_beat_t beat[2] = { 0 };
+        for (uint32_t i = 0; i < count && i < 2; i++) beat_now(decks[i], &beat[i]);
+        dsp_service(beat);
+        /* after both decks, the effects */
+        const bool turn = other == 0xFF && monitored == count - 1;
+        if (other == 0xFF) monitored = (uint8_t)((monitored + 1) % count);
+        other = turn ? dsp_monitor_slot() : 0xFF;
+        scsp_mslc_set(other != 0xFF ? other : decks[monitored]->slot[decks[monitored]->bank][0]);
         dma_kick();
         const uint16_t t1 = cpu_frt_count_get();
         stream_service(decks, count);
@@ -808,6 +813,16 @@ static void fetch(deck_t *d, uint32_t frame)
 static int64_t beats_at(const deck_t *d, int64_t frame)
 {
         return (frame - d->track->grid_frame) * d->track->bpm_16_16 / (60 * 44100);
+}
+
+/* For the effects: where the deck is, in beats. */
+static void beat_now(const deck_t *d, dsp_beat_t *b)
+{
+        if (d->track == NULL || d->track->bpm_16_16 == 0) return;
+        b->playing = d->playing;
+        b->beat = (int32_t)beats_at(d, d->pos);
+        b->per_vblank = (int32_t)(((uint64_t)d->pos_inc * d->track->bpm_16_16 / (60 * 44100)) >> 16);
+        b->bpm_x100 = deck_bpm_x100(d);
 }
 
 static bool has_grid(const deck_t *d)

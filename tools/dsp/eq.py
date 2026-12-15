@@ -1,6 +1,5 @@
 """The mixer's EQ and filter as a program for the SCSP's DSP.
 
-    python tools/dsp/eq.py OUTDIR      write dsp_eq.h (run by CMake)
     python tools/dsp/eq.py --check     print the simulated frequency response
 
 The DSP runs 128 steps per sample at 44.1 kHz. Each step is one multiply-add:
@@ -9,7 +8,7 @@ The DSP runs 128 steps per sample at 44.1 kHz. Each step is one multiply-add:
 TEMP is a 128-word ring that moves one place every sample, so what was written
 to address a is found at a+1 one sample later: that is the filters' memory.
 
-Per channel (deck A left, A right, B left, B right), 31 steps:
+Per channel (deck A left, A right, B left, B right), 23 steps:
 
     in --> [split 250 Hz] --low-----------------------> *LOW --+
                 |                                              |
@@ -17,35 +16,31 @@ Per channel (deck A left, A right, B left, B right), 31 steps:
                                  |                             |
                                  +--high--------------> *HI ---+
 
-A split is two 1st-order all-passes in a row, y1 = A(x) and y2 = A(y1):
-    low = (x + 2 y1 + y2) / 4     high = (x - 2 y1 + y2) / 4
-These are 2nd-order Linkwitz-Riley bands, and low - high = y1 exactly: with the
-knobs centred the bands add up to a flat response right up to 22 kHz, and a
-killed band falls away at 12 dB per octave.
+A split is two one-pole low-passes in a row, p1 = P(x) and p2 = P(p1):
+    low = p2     high = x - 2 p1 + p2 = (1 - P)(1 - P) x
+so a killed band falls away at 12 dB per octave, and low - high = 2 p1 - x is
+close to an all-pass: with the knobs centred the bands add up to a flat response
+within 0.4 dB, given a fixed lift of the top band (HI_LIFT). The other 36 steps
+are for the effects: see fx.py.
 
 The filter is a state-variable filter, whose output blends its three parts:
     d = in - low;  band' = band + f * (d - q * band);  low' = low + f * band'
 In the middle of the knob they add up to exactly its input."""
 import math
-import sys
-from pathlib import Path
 
 FS = 44100
-LOW_HZ, HIGH_HZ = 250, 2500
+P_LOW, P_HIGH = 0.035, 0.34       # the one-poles: about 250 Hz and 2.5 kHz
+HI_LIFT = 1.75
 FILTER_Q = 0.8                     # band feedback: lower = more resonance (Q = 1/q)
 KNOB = 64                          # knobs run -64 .. 0 .. +64
 
 # ------------------------------------------------------------------ coefficients
-ZERO, ONE, MINUS, A_LOW, MA_LOW, A_HIGH, MA_HIGH, QUARTER, HALF, MQUARTER = range(10)
-FIXED = 10
-DECK_COEF = 16                     # then 16 per deck:
-G_L4, G_L2, G_D4, G_S2, C_F, C_MFQ, C_D, C_B, C_L = range(9)
+ZERO, ONE, MHALF, PL, MPL, PL2, PH, MPH = range(8)
+FIXED = 8
+DECK_COEF, DECK_COEFS = 8, 10      # per deck: 4 for the EQ, 6 for the filter
+G_LOW, G_B2, G_MHI, G_HI, C_F, C_MF, C_MFQ, C_D, C_B, C_L = range(10)
+FX_COEF, FX_COEFS = 28, 16         # then 16 per deck for its effect
 EQ_COEFS = 4                       # the first four come from the three EQ knobs
-
-
-def allpass(hz):
-    t = math.tan(math.pi * hz / FS)
-    return (t - 1) / (t + 1)
 
 
 def svf_f(hz):
@@ -86,194 +81,233 @@ def filter_coefs(k):
     if k > 0:                              # this kind of filter lifts the top as it opens up
         over = max(1.0, svf_gain(f, cd, cb, cl, 16000))
         cd, cb, cl = cd / over, cb / over, cl / over
-    return f, -f * FILTER_Q, cd, cb, cl
+    return f, -f, -f * FILTER_Q, cd, cb, cl - cd       # out = cd * in + cb * band + (cl - cd) * low
 
 
 def eq_coefs(low, mid, hi):
-    """The bands share their all-passes, so the gains combine: see build().
-    Halved: the sum is doubled again when it is stored."""
-    gl, gm, gh = eq_gain(low) / 2, eq_gain(mid) / 2, eq_gain(hi) / 2
-    return gl / 4, gl / 2, (gm - gh) / 4, (gm + gh) / 2
+    """For p2 of the low split (kept halved), p2 of the high split, its input and
+    (twice) its p1. A quarter of the real gains: see build()."""
+    gl, gm, gh = eq_gain(low), eq_gain(mid), eq_gain(hi) * HI_LIFT
+    return gl / 2, (gm - gh) / 4, -gh / 4, gh / 4
 
 
 def coef_table(knobs):
     """knobs: per deck (low, mid, hi, filter)."""
     c = [0] * 64
-    for i, v in ((ONE, 1), (MINUS, -1), (A_LOW, allpass(LOW_HZ)), (MA_LOW, -allpass(LOW_HZ)),
-                 (A_HIGH, allpass(HIGH_HZ)), (MA_HIGH, -allpass(HIGH_HZ)), (QUARTER, 0.25), (HALF, 0.5),
-                 (MQUARTER, -0.25)):
+    for i, v in ((ONE, 1), (MHALF, -0.5), (PL, P_LOW), (MPL, -P_LOW), (PL2, P_LOW / 2), (PH, P_HIGH), (MPH, -P_HIGH)):
         c[i] = q12(v)
     for d, (lo, mid, hi, flt) in enumerate(knobs):
         for i, v in enumerate(eq_coefs(lo, mid, hi) + filter_coefs(flt)):
-            c[DECK_COEF + 16 * d + i] = q12(v)
+            c[DECK_COEF + DECK_COEFS * d + i] = q12(v)
     return c
 
 # ------------------------------------------------------------------ assembler
+def MEMS(n): return 'in', n                # a word read from delay memory
+def MIXS(n): return 'in', 0x20 + n         # what the slots send
+
+
+COEF, YHIGH, YLOW = 1, 2, 3                # Y: a coefficient, or the Y register's bits 23-11 or 15-4
+
+
 class Program:
-    def __init__(self):
-        self.steps = []
-        self.pending = None                # a result to store during the next step
+    """Steps in order. A result is stored during the step after its last
+    multiply-add, and can be read from the step after that. Delay memory only
+    takes a read or a write on odd steps; a word read on step n arrives in MEMS
+    on step n+2 and can be used from n+3."""
 
-    def _emit(self, **f):
-        if self.pending:
-            kind, addr, shift = self.pending
-            if kind == 'T' and f.get('reads') == addr:
-                self.pending, keep = None, self.pending
-                self.steps.append(dict(twt=addr, shift=keep[2]))   # it must land first
-            else:
-                self.pending = None
-                f['twt' if kind == 'T' else 'ewt'] = addr
-                f['shift'] = shift
+    def __init__(self, start=0, carry=()):
+        self.start, self.steps, self.carry = start, [], dict(carry)
+        self.ready = {}                    # TEMP address -> first step that may read it
+
+    def _next(self):
+        f, self.carry = self.carry, {}
         self.steps.append(f)
+        return f
 
-    def mac(self, x, coef, b):
-        """ACC = x * coef + b. x: TEMP address or ('in', n). b: None, 'acc',
-        '+' or '-' (plus or minus the same TEMP word as x)."""
-        f = dict(coef=coef)
+    def mac(self, x, y, b=None, **also):
+        """ACC = x * y + b. x: TEMP address, MEMS(n) or MIXS(n). y: coefficient,
+        'yhigh' or 'ylow'. b: None, 'acc', '-acc', or '+' (the TEMP word that x
+        is). also: other fields of this step."""
+        n, f = len(self.steps), self._next()
+        f['ysel'] = {'yhigh': YHIGH, 'ylow': YLOW}.get(y, COEF)
+        f['coef'] = y if isinstance(y, int) else ZERO
         if isinstance(x, tuple):
-            f['ira'] = x[1]
-            assert b in (None, 'acc')
+            f['ira'], f['xin'] = x[1], 1
+            assert b != '+' and 'ira' not in also
         else:
-            f['tra'] = f['reads'] = x
+            assert n >= self.ready.get(x, 0), f'step {n}: TEMP {x} is ready on step {self.ready[x]}'
+            f['tra'] = x
         if b is None:
             f['zero'] = 1
-        elif b == 'acc':
+        elif b != '+':
             f['bsel'] = 1
-        elif b == '-':
-            f['negb'] = 1
-        self._emit(**f)
+            if b == '-acc':
+                f['negb'] = 1
+        f.update(also)
+        return self
 
-    def store(self, addr, shift=0):
-        assert not self.pending
-        self.pending = ('T', addr, shift)
+    def nop(self, **also):
+        self._next().update(dict(zero=1), **also)
+        return self
 
-    def out(self, n):
-        assert not self.pending
-        self.pending = ('E', n, 0)
+    def store(self, addr=None, out=None, mem=None, shift=0):
+        """The last result goes to TEMP, an output and/or delay memory."""
+        n = len(self.steps)                # the step that does it
+        assert not self.carry
+        self.carry['shift'] = shift
+        if addr is not None:
+            self.carry['twt'] = addr
+            self.ready[addr] = n + 1
+        if out is not None:
+            self.carry['ewt'] = out
+        if mem is not None:
+            assert (self.start + n) & 1, f'step {n}: memory write on an even step'
+            self.carry['mwt'], self.carry['masa'] = 1, mem
+        return self
 
-    def finish(self):
-        if self.pending:
-            self._emit(zero=1)
-        assert len(self.steps) <= 128, len(self.steps)
-        return self.steps
+    def add(self, step, **also):
+        """More fields for an earlier step."""
+        f = self.steps[step]
+        assert not set(also) & set(f), (step, also, f)
+        f.update(also)
+
+    def read(self, step, masa, mems, **also):
+        assert (self.start + step) & 1, f'step {step}: memory read on an even step'
+        self.add(step, mrt=1, masa=masa, **also)
+        self.add(step + 2, iwt=mems)
 
 
 def words(s):
     """One step as the DSP's four 16-bit program words."""
-    twt, ewt, ira = s.get('twt'), s.get('ewt'), s.get('ira')
+    twt, ewt, iwt = s.get('twt'), s.get('ewt'), s.get('iwt')
     w0 = s.get('tra', 0) << 8 | (0x80 | twt if twt is not None else 0)
-    w1 = (0x8000 | ira << 6 if ira is not None else 0) | 1 << 13          # YSEL = coefficient
-    w2 = ((0x1000 | ewt << 8) if ewt is not None else 0) | s.get('shift', 0) << 4 \
+    w1 = s.get('xin', 0) << 15 | s.get('ysel', COEF) << 13 | s.get('ira', 0) << 6 | (0x20 | iwt if iwt is not None else 0)
+    w2 = s.get('mwt', 0) << 14 | s.get('mrt', 0) << 13 | ((0x1000 | ewt << 8) if ewt is not None else 0) \
+        | s.get('adrl', 0) << 7 | s.get('shift', 0) << 4 | s.get('yrl', 0) << 3 \
         | s.get('negb', 0) << 2 | s.get('zero', 0) << 1 | s.get('bsel', 0)
-    w3 = s.get('coef', ZERO) << 9
+    w3 = s.get('coef', ZERO) << 9 | s.get('masa', 0) << 2 | s.get('adrgb', 0) << 1 | s.get('nxadr', 0)
     return w0, w1, w2, w3
 
 
+TAPS = 8                                   # per deck: plain reads of delay memory, always on
+CH_TEMP = 18                               # TEMP words per channel
+A1, A2, H, B1, B2, EQ, BD, LO, OUT = range(0, 18, 2)
+FX_TEMP = 4 * CH_TEMP                      # then 28 words per deck
+
+
 def build():
+    """The EQ and filter: the first 92 steps, and what step 92 must also do."""
     p = Program()
-    for ch in range(4):
-        o = DECK_COEF + 16 * (ch >> 1)
-        t = 20 * ch
-        # written here; last sample's value is at +1
-        x, y1, y2, h, z1, z2, lo, bd = (t + 2 * i for i in range(8))
-        eq, d = t + 16, t + 18
-
-        def allpass_step(src, dst, a, ma):     # dst = a * (src - dst') + src'
-            # src was usually stored just now, so read it last: no waiting
-            p.mac(dst + 1, ma, None)
-            p.mac(src + 1, ONE, 'acc')
-            p.mac(src, a, 'acc')
-            p.store(dst)
-
-        p.mac(('in', 0x20 + ch), ONE, None)
-        p.store(x)
-        allpass_step(x, y1, A_LOW, MA_LOW)
-        allpass_step(y1, y2, A_LOW, MA_LOW)
-        p.mac(x, MQUARTER, None)               # h = -high of the first split
-        p.mac(y1, HALF, 'acc')
-        p.mac(y2, MQUARTER, 'acc')
-        p.store(h)
-        allpass_step(h, z1, A_HIGH, MA_HIGH)
-        allpass_step(z1, z2, A_HIGH, MA_HIGH)
-        # LOW (x + 2 y1 + y2)/4 + MID (h + 2 z1 + z2)/4 - HI (h - 2 z1 + z2)/4
-        p.mac(x, o + G_L4, None)
-        p.mac(y1, o + G_L2, 'acc')
-        p.mac(y2, o + G_L4, 'acc')
-        p.mac(h, o + G_D4, 'acc')
-        p.mac(z1, o + G_S2, 'acc')
-        p.mac(z2, o + G_D4, 'acc')
-        p.store(eq, shift=1)
-        # filter
-        p.mac(lo + 1, MINUS, None)
-        p.mac(eq, ONE, 'acc')
-        p.store(d)
-        p.mac(bd + 1, o + C_MFQ, '+')
-        p.mac(d, o + C_F, 'acc')
-        p.store(bd)
-        p.mac(lo + 1, ZERO, '+')               # low, exactly
-        p.mac(bd, o + C_F, 'acc')
-        p.store(lo)
-        p.mac(bd + 1, o + C_B, None)
-        p.mac(lo + 1, o + C_L, 'acc')
-        p.mac(d, o + C_D, 'acc')
-        p.out(ch)
-    return p.finish()
+    for deck in range(2):
+        o = DECK_COEF + DECK_COEFS * deck
+        # (address t now is t + 1 next time.) Left and right take turns, so
+        # that results have landed when they are needed.
+        chans = [(2 * deck + i, CH_TEMP * (2 * deck + i)) for i in range(2)]
+        for ch, t in chans:
+            p.mac(t + A1 + 1, MPL, '+').mac(MIXS(ch), PL, 'acc').store(t + A1)
+        for ch, t in chans:
+            p.mac(t + A2 + 1, MPL, '+').mac(t + A1, PL2, 'acc').store(t + A2)      # halved
+            p.mac(MIXS(ch), MHALF, '-acc').mac(t + A1, ONE, 'acc').store(t + H, shift=1)
+        for ch, t in chans:
+            p.mac(t + B1 + 1, MPH, '+').mac(t + H, PH, 'acc').store(t + B1)
+        for ch, t in chans:
+            p.mac(t + B2 + 1, MPH, '+').mac(t + B1, PH, 'acc').store(t + B2)
+        for ch, t in chans:                # a quarter of the sum, stored as a half
+            p.mac(t + A2, o + G_LOW).mac(t + H, o + G_MHI, 'acc').mac(t + B1, o + G_HI, 'acc')
+            p.mac(t + B1, o + G_HI, 'acc').mac(t + B2, o + G_B2, 'acc').store(t + EQ, shift=1)
+        for ch, t in chans:
+            p.mac(t + BD + 1, o + C_MFQ, '+').mac(t + EQ, o + C_F, 'acc').mac(t + LO + 1, o + C_MF, 'acc').store(t + BD)
+        for ch, t in chans:
+            p.mac(t + LO + 1, ZERO, '+').mac(t + BD, o + C_F, 'acc').store(t + LO)
+        for ch, t in chans:
+            p.mac(t + BD + 1, o + C_B).mac(t + LO + 1, o + C_L, 'acc').mac(t + EQ, o + C_D, 'acc')
+            p.store(t + OUT, out=ch, shift=1)
+    for i in range(2 * TAPS):
+        p.read(1 + 4 * i, (i & 7) + 16 * (i >> 3), (i & 7) + 16 * (i >> 3))
+    assert len(p.steps) == 92
+    return p.steps, p.carry
 
 # ------------------------------------------------------------------ simulator
 def sat24(v):
     return max(-(1 << 23), min((1 << 23) - 1, v))
 
 
-class Sim:
-    """Bit-level model of the steps used here (no memory, FRC or Y register)."""
+def sign(v, bits):
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if v >> (bits - 1) else v
 
-    def __init__(self, steps, coef):
-        self.steps, self.coef = steps, coef
+
+class Sim:
+    """Bit-level model of the fields used here. Delay memory keeps 16 bits
+    (really a 16-bit float, so quiet sounds are finer than this)."""
+
+    def __init__(self, steps, coef, madrs=None):
+        self.steps, self.coef, self.madrs = steps, coef, madrs or [0] * 32
         self.temp, self.dec, self.acc = [0] * 128, 0, 0
+        self.ram, self.mems, self.y, self.adrs = {}, [0] * 32, 0, 0
+        self.value, self.pending = 0, None
+        self.efreg = [0] * 16
 
     def run(self, inputs):
-        """inputs: four 24-bit samples. Returns four 16-bit outputs."""
-        temp, dec, acc, coef = self.temp, self.dec, self.acc, self.coef
-        out = [0, 0, 0, 0]
+        """inputs: 24-bit samples, up to 16. Returns the sixteen 16-bit outputs."""
+        temp, dec, acc, coef, ram = self.temp, self.dec, self.acc, self.coef, self.ram
         for s in self.steps:
-            if 'tra' in s:
-                t = temp[(s['tra'] + dec) & 127]
-            else:
-                t = temp[dec & 127]
-            x = inputs[s['ira'] - 0x20] if 'ira' in s else t
-            b = 0 if s.get('zero') else acc if s.get('bsel') else -t if s.get('negb') else t
-            if 'twt' in s or 'ewt' in s:
-                v = sat24(acc * 2 if s.get('shift') == 1 else acc)
-                if 'twt' in s:
-                    temp[(s['twt'] + dec) & 127] = v
+            g = s.get
+            t = temp[(g('tra', 0) + dec) & 127]
+            ira = g('ira', 0)
+            inp = inputs[ira - 0x20] if ira >= 0x20 else self.mems[ira]
+            ys = g('ysel', COEF)
+            y = coef[g('coef', ZERO)] if ys == COEF else sign(self.y >> 11, 13) if ys == YHIGH else (self.y >> 4) & 0xFFF
+            if g('yrl'):
+                self.y = inp & 0xFFFFFF
+            b = 0 if g('zero') else acc if g('bsel') else t
+            if g('negb'):
+                b = -b
+            v = sat24(acc * 2 if g('shift') == 1 else acc)
+            if 'twt' in s:
+                temp[(s['twt'] + dec) & 127] = v
+            if 'ewt' in s:
+                self.efreg[s['ewt']] = v >> 8
+            if 'iwt' in s:
+                self.mems[s['iwt']] = self.value
+            if self.pending:
+                kind, a, w = self.pending
+                if kind == 'r':
+                    self.value = ram.get(a, 0) << 8
                 else:
-                    out[s['ewt']] += v >> 8
-            acc = ((x * coef[s.get('coef', ZERO)]) >> 12) + b
+                    ram[a] = w
+                self.pending = None
+            if g('mrt') or g('mwt'):
+                a = self.madrs[s['masa']] + g('nxadr', 0) + (sign(self.adrs, 12) if g('adrgb') else 0) + dec & 0xFFFF
+                self.pending = ('r', a, 0) if g('mrt') else ('w', a, v >> 8)
+            if g('adrl'):
+                self.adrs = (inp >> 16) & 0xFFF
+            acc = (((inp if g('xin') else t) * y) >> 12) + b
         self.acc = acc
-        self.dec = (dec - 1) & 127
-        return out
+        self.dec = (dec - 1) & 0xFFFF
+        return self.efreg
 
 
-def model(samples, knobs):
+def model(samples, knobs, low_only=False):
     """The same filters in floating point, for one channel: fast enough to run
-    over music. knobs: (low, mid, hi, filter). Returns a list of floats."""
-    al, ah = (q12(allpass(f)) / 4096 for f in (LOW_HZ, HIGH_HZ))
-    l4, l2, d4, s2 = (2 * c for c in eq_coefs(*knobs[:3]))
-    f, mfq, cd, cb, cl = filter_coefs(knobs[3])
-    xo = y1 = y2 = ho = z1 = z2 = lo = bd = 0.0
+    over music. knobs: (low, mid, hi, filter). Returns a list of floats.
+    low_only: the filter's low-pass output, which the FILTER effect goes on from."""
+    pl, ph = q12(P_LOW) / 4096, q12(P_HIGH) / 4096
+    l2, b4, h4, _ = (4 * c for c in eq_coefs(*knobs[:3]))
+    f, _, mfq, cd, cb, cl = filter_coefs(knobs[3])
+    a1 = a2 = b1 = b2 = lo = bd = 0.0
     out = []
     for x in samples:
-        n1 = al * (x - y1) + xo
-        n2 = al * (n1 - y2) + y1
-        h = (2 * n1 - x - n2) / 4
-        m1 = ah * (h - z1) + ho
-        m2 = ah * (m1 - z2) + z1
-        e = l4 * (x + n2) + l2 * n1 + d4 * (h + m2) + s2 * m1
-        xo, y1, y2, ho, z1, z2 = x, n1, n2, h, m1, m2
-        d = e - lo
-        out.append(cb * bd + cl * lo + cd * d)
-        bd += mfq * bd + f * d
+        a1 += pl * (x - a1)
+        a2 += pl * (a1 - a2)
+        h = 2 * a1 - x - a2
+        b1 += ph * (h - b1)
+        b2 += ph * (b1 - b2)
+        e = l2 / 2 * a2 + h4 * h - 2 * h4 * b1 + b4 * b2
+        o = cd * e + cb * bd + cl * lo
+        bd += mfq * bd + f * (e - lo)
         lo += f * bd
+        out.append(lo if low_only else o)
     return out
 
 # ------------------------------------------------------------------ check, output
@@ -282,7 +316,8 @@ FREQS = [30, 50, 80, 125, 200, 250, 320, 500, 800, 1250, 2000, 2500, 3200, 5000,
 
 def response(knobs, level=0.25):
     """dB at each frequency, from the bit-level simulator."""
-    steps, row = build(), []
+    steps, carry = build()
+    steps, row = steps + [dict(carry, zero=1)], []
     for hz in FREQS:
         sim = Sim(steps, coef_table([knobs, knobs]))
         n0, n = 3000, max(2205, int(FS / hz) * 4)
@@ -291,7 +326,7 @@ def response(knobs, level=0.25):
         re = im = 0.0
         for i in range(n0 + n):
             w = 2 * math.pi * hz * i / FS
-            y = sim.run([int(a * math.sin(w))] * 4)[0] * 256
+            y = sim.run([int(a * math.sin(w))] * 16)[0] * 256
             if i >= n0:
                 re += y * math.cos(w)
                 im += y * math.sin(w)
@@ -300,7 +335,7 @@ def response(knobs, level=0.25):
 
 
 def check():
-    print(f'{len(build())} of 128 steps')
+    print(f'{len(build()[0])} of 128 steps')
     print(' ' * 22 + ''.join(f'{f:>6}' for f in FREQS))
     for name, k in [('all centred', (0, 0, 0, 0)), ('LOW killed', (-64, 0, 0, 0)), ('MID killed', (0, -64, 0, 0)),
                     ('HI killed', (0, 0, -64, 0)), ('all killed', (-64, -64, -64, 0)), ('LOW +6', (64, 0, 0, 0)),
@@ -310,27 +345,5 @@ def check():
         print(f'{name:22}' + ''.join(f'{v:6.1f}' for v in response(k)))
 
 
-def header(path):
-    steps = build()
-    h = ['/* Generated by tools/dsp/eq.py. Do not edit. */', '#ifndef KRETSA_DSP_EQ_H', '#define KRETSA_DSP_EQ_H',
-         '#include <stdint.h>', '', f'#define DSP_STEPS {len(steps)}', f'#define DSP_KNOB {KNOB}',
-         f'#define DSP_FIXED {FIXED}', f'#define DSP_DECK_COEF {DECK_COEF}      /* then 16 per deck: 4 for the EQ, 5 for the filter */',
-         'static const uint16_t dsp_program[DSP_STEPS][4] = {']
-    h += ['        { ' + ', '.join(f'0x{w:04X}' for w in words(s)) + ' },' for s in steps]
-    h += ['};', '', '/* Fixed coefficients, 4.12 signed */', 'static const int16_t dsp_coef[DSP_FIXED] = {',
-          '        ' + ', '.join(str(c) for c in coef_table([(0, 0, 0, 0)] * 2)[:FIXED]), '};', '',
-          '/* EQ knob -64..+64 to gain, halved, 4.12. With l, m, h from here the EQ',
-          ' * coefficients are l/4, l/2, (m-h)/4, (m+h)/2. */',
-          f'static const int16_t dsp_gain[{2 * KNOB + 1}] = {{']
-    g = [round(eq_gain(k) / 2 * 4096) for k in range(-KNOB, KNOB + 1)]
-    h += ['        ' + ', '.join(map(str, g[i:i + 12])) + ',' for i in range(0, len(g), 12)]
-    h += ['};', f'static const int16_t dsp_filter[{2 * KNOB + 1}][5] = {{  /* f, -f*q, then the blend */']
-    h += ['        { ' + ', '.join(str(q12(c)) for c in filter_coefs(k)) + ' },' for k in range(-KNOB, KNOB + 1)]
-    h += ['};', '', '#endif']
-    Path(path).mkdir(parents=True, exist_ok=True)
-    (Path(path) / 'dsp_eq.h').write_text('\n'.join(h) + '\n', 'utf-8', newline='\n')
-    print(f'EQ program: {len(steps)} of 128 steps')
-
-
 if __name__ == '__main__':
-    check() if sys.argv[1:] == ['--check'] else header(sys.argv[1])
+    check()

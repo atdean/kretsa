@@ -31,6 +31,9 @@ enum ui_action {
         UI_SEEK, UI_TEMPO, UI_VOLUME, UI_XFADE,
         UI_KNOB,                        /* arg = enum ui_knob */
         UI_KILL,                        /* arg = UI_HI .. UI_LOW */
+        UI_FX_NAME,                     /* arg = 0: the effect before, 1: the next */
+        UI_FX_KNOB,                     /* arg = 0-2 */
+        UI_FX_ON,
         UI_ROW,                         /* arg = 0-6, visible row */
         UI_SCROLL
 };
@@ -55,6 +58,9 @@ typedef struct {
         uint8_t volume[2];              /* channel faders, lines down from the top: 0-140 */
         int8_t knob[2][UI_KNOBS];       /* -64 .. +64 */
         bool kill[2][UI_KNOBS];         /* HI, MID, LOW */
+        uint8_t fx_type[2];             /* see dsp.h */
+        bool fx_on[2];
+        int8_t fx_knob[2][3];           /* -64 .. +64 */
         int16_t cursor_x, cursor_y;
         const ui_control_t *hover;      /* outlined; NULL = none */
         bool pressed;                   /* ... in orange while held down */
