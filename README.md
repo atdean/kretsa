@@ -16,6 +16,7 @@ cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md
 | `tools/trackconv.py` | MP3 to Saturn track library converter (Python 3.10+, ffmpeg) |
 | `tools/satdj/` | ID3 + Traktor-analysis readers, ADPCM codec, on-disc formats |
 | `tools/toolchain/setup-wsl.sh` | Builds the SH-2 GCC + libyaul in WSL |
+| `tools/build-and-run.ps1` | Builds in WSL and launches the result (CLion's Run button) |
 | `tools/run-mednafen.sh` | Launches a disc image in Mednafen with the 4 MB cart |
 | `tools/verify_playback.py` | Checks a Mednafen recording of the self-test build against the track |
 | `tools/mockup/` | UI drawing code: mockup renderer, and `build_ui.py`, which generates the Saturn's panels, palette and fonts at build time |
@@ -31,14 +32,15 @@ cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md
 2. **Mednafen:** `winget install MednafenTeam.Mednafen`, then put a Saturn
    BIOS (`mpr-17933.bin` US/EU or `sega_101.bin` JP) in Mednafen's
    `firmware` folder.
-3. **CLion:**
+3. **CLion:** pick the **Kretsa (Mednafen)** run configuration and press Run.
+   It runs `tools/build-and-run.ps1`: build in WSL, then boot the disc in
+   Mednafen. It needs no CLion toolchain.
+
+   For code completion and navigation, also load the CMake project (optional):
    - *Settings → Build, Execution, Deployment → Toolchains → + → WSL*, and
      keep its name **WSL**.
-   - Right-click `CMakeLists.txt` → *Load CMake Project*. The preset
-     **Saturn Debug (WSL)** appears as a profile.
-   - Pick the **Kretsa (Mednafen)** run configuration and press Run. It
-     builds `kretsa.elf` → `IP.BIN` → `kretsa.iso/.cue` and boots it.
-
+   - Right-click `CMakeLists.txt` → *Load CMake Project*, and enable the
+     **Saturn Debug (WSL)** profile in place of the default *Debug* one.
 ## Building the track library
 
 ```powershell
