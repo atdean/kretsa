@@ -32,15 +32,24 @@ else()
     set(library_dirs "${KRETSA_LIBRARY_DIR}")
 endif()
 
-option(KRETSA_SELFTEST "Play a fixed script for tools/verify_playback.py instead of reading the pad" OFF)
+set(KRETSA_SELFTEST 0 CACHE STRING
+    "Play a fixed script for tools/verify_playback.py: 0 off, 1 one deck, 2 two decks")
+
+option(KRETSA_BENCH "Boot into the bus benchmark (src/bench.c) instead of the decks" OFF)
 
 add_executable(kretsa
     src/main.c
     src/deck.c
+    src/bench.c
 )
 target_include_directories(kretsa PRIVATE src)
+# The ADPCM decoder runs in the VBlank interrupt for both decks: always optimise it.
+set_source_files_properties(src/deck.c PROPERTIES COMPILE_OPTIONS "-O2")
+if(KRETSA_BENCH)
+    target_compile_definitions(kretsa PRIVATE KRETSA_BENCH)
+endif()
 if(KRETSA_SELFTEST)
-    target_compile_definitions(kretsa PRIVATE KRETSA_SELFTEST)
+    target_compile_definitions(kretsa PRIVATE KRETSA_SELFTEST=${KRETSA_SELFTEST})
 endif()
 target_compile_options(kretsa PRIVATE
     -Wall -Wextra -Wshadow -Wduplicated-cond -Wduplicated-branches

@@ -50,26 +50,40 @@ analysis stored inside the MP3s (ID3 `PRIV:TRAKTOR4`). Without it, only the
 `TBPM` tag is used and the grid is unknown. Formats are documented in
 `tools/satdj/adpcm.py` and `tools/satdj/dbformat.py`.
 
-## Deck A test (current build)
+## Two-deck test (current build)
 
-Boots, finds the cart and library, and plays track 1 on deck A. Pad 1:
-**A** play/pause, **B** back to start, **X** pitch 0, **Left/Right** pitch
-±0.1 %, **L/R** ±1 %, **Up/Down** pick a track, **C** load it.
+Boots, finds the cart and library, loads tracks 1 and 2 and plays deck A.
+Pad 1 controls the deck in [brackets]:
 
-`src/deck.c`: the main loop streams the `.ADP` from CD into a 2 MB cart ring.
-Every VBlank the SH-2 decodes ADPCM into two 16K-sample rings in sound RAM,
-and two SCSP slots (hard left/right) loop over them. The SCSP does the pitch.
+| Button | Does |
+|---|---|
+| Y | switch deck |
+| A / B | play-pause / back to start |
+| Start | sync tempo to the other deck (tempo only, not phase) |
+| Left/Right, L/R | pitch ±0.1 %, ±1 % |
+| X | pitch 0 |
+| Z + Left/Right | crossfader |
+| Up/Down, C | pick a track, load it |
 
-### Automated playback check
+How `src/deck.c` plays a track: CD → (background reads, SH-2 DMA) → 2 MB cart
+ring per deck → (ADPCM decode on the SH-2) → work RAM → (SCU DMA) → ring
+buffers in sound RAM → two SCSP slots per deck, which do pitch and level.
+All of it runs from the VBlank interrupt, so slow UI code can't starve it.
 
-A self-test build plays a fixed script (pitch ±6 %, seek, pause/resume).
-Record it in Mednafen and compare against a reference decode:
+### Automated playback checks
+
+Self-test builds play a fixed script; record them in Mednafen and compare with
+a reference decode. 1 = one deck (pitch, seek, pause), 2 = two decks
+(crossfader, sync, mix).
 
 ```bash
-cmake --preset saturn-debug -B build/selftest -DKRETSA_SELFTEST=ON && cmake --build build/selftest
-mednafen -ss.cart extram4 -sound.volume 0 -soundrecord rec.wav build/selftest/kretsa.cue   # ~70 s, then quit
-python3 tools/verify_playback.py rec.wav library/TRACKS/T000.ADP
+cmake --preset saturn-debug -B build/selftest2 -DKRETSA_SELFTEST=2 && cmake --build build/selftest2
+mednafen -ss.cart extram4 -sound.volume 0 -soundrecord rec.wav build/selftest2/kretsa.cue   # ~45 s (~70 s for 1), then quit
+python3 tools/verify_playback.py rec.wav library/TRACKS/T000.ADP --deck-b library/TRACKS/T001.ADP   # no --deck-b for 1
 ```
+
+`-DKRETSA_BENCH=ON` boots into `src/bench.c` instead: timings for moving data
+between CD, cart, work RAM and sound RAM. Worth running on real hardware.
 
 ## Command-line build (WSL)
 

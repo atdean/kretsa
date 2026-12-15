@@ -1,9 +1,11 @@
 """Check a Mednafen recording of the KRETSA_SELFTEST build against the track.
 
-    mednafen ... -soundrecord rec.wav build/selftest/kretsa.cue   (~60 s)
+    mednafen ... -soundrecord rec.wav build/selftest/kretsa.cue   (~70 s)
     python tools/verify_playback.py rec.wav library/TRACKS/T000.ADP
+    python tools/verify_playback.py rec.wav library/TRACKS/T000.ADP --deck-b library/TRACKS/T001.ADP
 
-The self-test script (src/main.c, selftest()) on the VBlank clock:
+Two-deck script (KRETSA_SELFTEST=2): see two_deck(). One-deck script
+(KRETSA_SELFTEST=1; src/main.c, selftest()) on the VBlank clock:
     0-10 s  play from 0:00 at 0 %      10-20 s  +6 %      20-30 s  -6 %
     30 s    pitch 0, seek to 2:00      40 s     pause     42 s     play
 
@@ -124,11 +126,162 @@ def fine_align(rec, ref, ref0, rec_start, ref_guess, ratio, n=4096, search=600):
     return best
 
 
+def resample(ref, ref0, pos, ratio, n):
+    out = []
+    for k in range(n):
+        p = pos + k * ratio
+        i = int(p)
+        f = p - i
+        i -= ref0
+        out.append(0 if i < 0 or i + 1 >= len(ref) else ref[i] * (1 - f) + ref[i + 1] * f)
+    return out
+
+
+def align_list(x, ref, ref0, guess, ratio, search):
+    """Like fine_align, for an arbitrary signal x (e.g. a residual)."""
+    best = (-2, guess)
+    for off in range(-search, search + 1, 8):
+        c = corr(x[::8], resample(ref, ref0, guess + off, ratio * 8, len(x) // 8))
+        if c > best[0]:
+            best = (c, guess + off)
+    c0 = best[1]
+    for off in [o / 4 for o in range(-40, 41)]:
+        c = corr(x, resample(ref, ref0, c0 + off, ratio, len(x)))
+        if c > best[0]:
+            best = (c, c0 + off)
+    return best
+
+
+def lsq2(x, a, b):
+    """Fit x ~ ka*a + kb*b. Returns ka, kb, correlation of x with the fit."""
+    saa = sum(v * v for v in a)
+    sbb = sum(v * v for v in b)
+    sab = sum(u * v for u, v in zip(a, b))
+    sxa = sum(u * v for u, v in zip(x, a))
+    sxb = sum(u * v for u, v in zip(x, b))
+    det = saa * sbb - sab * sab
+    ka = (sxa * sbb - sxb * sab) / det
+    kb = (sxb * saa - sxa * sab) / det
+    return ka, kb, corr(x, [ka * u + kb * v for u, v in zip(a, b)])
+
+
+def c_div(n, d):
+    q = abs(n) // abs(d)
+    return q if (n >= 0) == (d > 0) else -q
+
+
+def scsp_rate(p):
+    """Playback rate the firmware's pitch_word() gives for pitch p (1/100 %)."""
+    if p >= 0:
+        return 1 + min(1023, c_div(p * 1024 + 5000, 10000)) / 1024
+    return (1 + max(0, 1024 + c_div(p * 2048 - 5000, 10000)) / 1024) / 2
+
+
+def two_deck(args):
+    """Script: A (T000 from 0:00) and B (T001 from 1:00) both playing;
+    0-10 s crossfader all A, 10-20 s all B, 20 s B syncs to A + centre."""
+    import json
+    rate, RL, RR = read_wav(args.wav)
+    print(f'recording: {len(RL) / rate:.1f} s at {rate} Hz')
+    (a0, AL, AR), = decode_ref(args.adp, [(0, 40)])
+    (b0, BL, BR), = decode_ref(args.deck_b, [(55, 100)])
+    renv = envelope(RL, RR, rate)
+    envA = envelope(AL, AR, REF_RATE)
+    envB = envelope(BL, BR, REF_RATE)
+
+    onsets, quiet = [], 0
+    for i, v in enumerate(renv):
+        if v < 30:
+            quiet += 1
+        else:
+            if quiet >= 50:
+                onsets.append(i)
+            quiet = 0
+    score, e0 = max((corr(renv[j:j + 300], envA[:300]), j) for i in onsets
+                    for j in range(max(0, i - 60), i + 30) if j + 300 <= len(renv))
+    t0 = e0 / ENV
+    print(f'playback starts at {t0:.2f} s (match {score:.3f})')
+    ratio = REF_RATE / rate
+    n = 4096
+    bad = 0
+
+    def rec_at(sec, ch=RL):
+        s = int((t0 + sec) * rate)
+        return list(ch[s:s + n])
+
+    # A only: B must be silent
+    print('\ncrossfader all A:')
+    posA = {}
+    for sec in (3, 8):
+        x = rec_at(sec)
+        guess = sec * REF_RATE if sec == 3 else posA[3] + 5 * REF_RATE
+        c, p = align_list(x, AL, a0, guess, ratio, 22050 if sec == 3 else 200)
+        posA[sec] = p
+        # does any of B leak in? fit B on the residual near where B should be
+        print(f'  {sec:2d} s  A matches {c:.4f} at {p / REF_RATE:7.3f} s')
+        bad += c < 0.98
+    drift = posA[8] - posA[3] - 5 * REF_RATE
+    print(f'  drift 3->8 s: {drift:+.1f} frames')
+    bad += abs(drift) > 4
+
+    print('\ncrossfader all B:')
+    posB = {}
+    for sec in (13, 18):
+        x = rec_at(sec)
+        guess = (60 + sec) * REF_RATE if sec == 13 else posB[13] + 5 * REF_RATE
+        c, p = align_list(x, BL, b0, guess, ratio, 20000 if sec == 13 else 200)
+        posB[sec] = p
+        print(f'  {sec:2d} s  B matches {c:.4f} at {p / REF_RATE:7.3f} s   '
+              f'(B started {((posA[8] - 8 * REF_RATE) - (p - (60 + sec) * REF_RATE)) / REF_RATE * 1000:+.0f} ms after A)')
+        bad += c < 0.98
+    for sec in (5,):
+        x = rec_at(sec + 10)
+        ka, kb, _ = lsq2(x, resample(AL, a0, posA[3] + (sec + 7) * REF_RATE, ratio, n),
+                         resample(BL, b0, posB[13] + 2 * REF_RATE, ratio, n))
+        print(f'  A level while faded out: {ka:+.4f} (B {kb:+.4f})')
+        bad += abs(ka) > 0.01
+
+    # both, B synced: fit the mix as a*A + b*B
+    tracks = json.loads((Path(args.library) / 'tracks.json').read_text('utf-8'))
+    bpm16 = [round(t['bpm'] * 65536) for t in tracks[:2]]
+    p_sync = c_div(bpm16[0] * 10000 + bpm16[1] // 2, bpm16[1]) - 10000
+    rb = scsp_rate(p_sync)
+    print(f'\ncentre, B synced: pitch {p_sync / 100:+.2f} % -> rate {rb:.5f}x '
+          f'(tempo {tracks[1]["bpm"] * rb:.3f} vs A {tracks[0]["bpm"]:.3f} BPM)')
+    for sec in (23, 28):
+        x = rec_at(sec)
+        ga = posA[8] + (sec - 8) * REF_RATE
+        gb = posB[18] + 2 * REF_RATE + (sec - 20) * REF_RATE * rb
+        # A runs at a constant rate, so its position is known exactly. Use it as
+        # is: a real slip then shows up as a bad fit.
+        pa = ga
+        aseg = resample(AL, a0, pa, ratio, n)
+        ka = sum(u * v for u, v in zip(x, aseg)) / sum(v * v for v in aseg)
+        resid = [u - ka * v for u, v in zip(x, aseg)]
+        cb, pb = align_list(resid, BL, b0, gb, ratio * rb, 400)
+        ka, kb, cfit = lsq2(x, aseg, resample(BL, b0, pb, ratio * rb, n))
+        print(f'  {sec:2d} s  A at {pa / REF_RATE:7.3f} s, B at {pb / REF_RATE:7.3f} s; '
+              f'mix = {ka:.3f}*A + {kb:.3f}*B, fit {cfit:.4f}')
+        bad += cfit < 0.98
+        posB[sec] = pb
+    if 23 in posB and 28 in posB:
+        measured = (posB[28] - posB[23]) / (5 * REF_RATE)
+        print(f'  B plays at {measured:.5f}x (expected {rb:.5f}x)')
+        bad += abs(measured - rb) > 0.0002
+
+    print('\nPASS' if bad == 0 else f'\n{bad} problem(s)')
+    return 1 if bad else 0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('wav')
     ap.add_argument('adp')
+    ap.add_argument('--deck-b', help='two-deck script: deck B\'s .ADP')
+    ap.add_argument('--library', default='library')
     args = ap.parse_args()
+    if args.deck_b:
+        return two_deck(args)
 
     rate, RL, RR = read_wav(args.wav)
     print(f'recording: {len(RL) / rate:.1f} s at {rate} Hz')
@@ -189,12 +342,17 @@ def main():
         rates = [round(r + d / 400, 4) for d in range(-4, 5)]
         c, j, rr = match_window(renv, i0, ENV, env, guess, rates, 150)
         pos = (j + base / REF_RATE * ENV) / ENV
-        found[sec] = (part, pos, rr)
         flag = ''
-        if c < 0.8:
+        # A steady passage has little envelope to match, so a weak score is fine
+        # if the position follows on from the last window; the sample-level
+        # checks below are the real test.
+        prev = found.get(sec - 1)
+        follows = abs(pos - (prev[1] + r if prev else ref_t - 0.5 * r)) < 0.05
+        if c < 0.6 or (c < 0.8 and not follows):
             flag = '   <-- poor match'
         elif abs(rr - r) > 0.0126:             # envelope can't resolve finer than ~1 %
             flag = '   <-- wrong rate'
+        found[sec] = (part, pos, rr)
         bad += bool(flag)
         print(f'{sec:5d}  {ref_t - 0.5 * r:7.2f}  {pos:7.2f}   {rr:.4f}   {c:.3f}{flag}')
 

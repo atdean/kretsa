@@ -3,12 +3,14 @@
  * it on the master SH-2 and plays it on two SCSP slots (left, right) that
  * loop over ring buffers in sound RAM. The SCSP does the pitch (OCT/FNS).
  *
- *   CD --(main loop, cd_block_sectors_read)--> cart ring (2 MB, 1024 blocks)
- *   cart ring --(VBlank-IN: ADPCM decode)--> sound RAM rings (4 x 4096 samples)
+ *   CD --(VBlank-IN + SH-2 DMA, background reads)--> cart ring (2 MB, 1024 blocks)
+ *   cart ring --(VBlank-IN: ADPCM decode)--> work RAM --(SCU DMA)-->
+ *       sound RAM rings (4 x 4096 samples)
  *   sound RAM rings --(SCSP slots, looping)--> DAC
  *
  * The SCSP's CA register says which 4096-sample segment a slot is playing;
- * every VBlank the decoder refills the segments the slot has finished with.
+ * the VBlank handler refills the segments the slot has finished with, one
+ * deck per VBlank (see decks_service).
  */
 #ifndef KRETSA_DECK_H
 #define KRETSA_DECK_H
@@ -22,13 +24,18 @@
 #define DECK_SEGS          4
 #define DECK_RING_SAMPLES  (DECK_SEG_SAMPLES * DECK_SEGS)
 #define DECK_CART_BLOCKS   1024            /* 2 MB of cart = 47 s of audio */
-#define DECK_READ_BLOCKS   16              /* CD read size: 32 KB, ~120 ms */
+#define DECK_PRIME_BLOCKS  24              /* read after a cold seek or when low: 48 KB, 1.1 s of audio */
+#define DECK_LOW_BLOCKS    108             /* 5 s */
+#define DECK_READ_BLOCKS   64              /* background read: 128 KB, 3 s of audio, few seeks */
+#define CD_COPY_SECTORS    16              /* most sectors copied per main-loop pass */
+#define DECK_CART_BYTES    (DECK_CART_BLOCKS * 2048)
 
 typedef struct deck_stats {
         uint32_t underruns;                /* blocks the decoder found missing */
         uint32_t cd_reads;
         uint32_t cd_errors;
         uint32_t decode_us_max;            /* worst segment decode time */
+        uint32_t decode_us;                /* latest segment decode time */
 } deck_stats_t;
 
 typedef struct deck {
@@ -42,8 +49,9 @@ typedef struct deck {
         uint8_t slot_l, slot_r;            /* SCSP slots */
         uint32_t ram_l, ram_r;             /* sound RAM byte offsets of the rings */
         uint8_t *cart;                     /* cart ring base */
+        int16_t (*stage)[2][DECK_SEG_SAMPLES]; /* decoded segments awaiting DMA */
 
-        /* streaming state, shared between main loop and VBlank handler */
+        /* streaming state, shared between main program and VBlank handler */
         volatile bool active;              /* VBlank handler services the deck */
         volatile bool playing;
         volatile uint32_t fill_block;      /* next block the CD reader will load */
@@ -55,11 +63,19 @@ typedef struct deck {
         int16_t lp, rp;
         uint8_t li, ri;
         uint8_t write_seg;                 /* next ring segment to fill */
+        volatile uint8_t play_seg;         /* segment being heard, from SCSP CA */
+        volatile uint32_t start_vblank;
         uint32_t seg_frame[DECK_SEGS];     /* first track frame in each segment */
 
         int16_t pitch_x100;                /* pitch in 1/100 % (e.g. 120 = +1.20 %) */
+        uint8_t fader_tl;                  /* extra attenuation from the mixer, 0.375 dB steps */
         deck_stats_t stats;
 } deck_t;
+
+/* Level: TL = headroom + autogain + fader. 16 steps = 6 dB of headroom so two
+ * decks at full level don't clip the SCSP mix. 255 = off. */
+#define DECK_HEADROOM_TL   16
+#define DECK_TL_OFF        255
 
 /* Once, from user_init: halt the sound CPU and take over the SCSP. */
 void deck_audio_init(void);
@@ -68,15 +84,32 @@ void deck_init(deck_t *d, uint8_t slot_l, uint8_t slot_r, uint32_t ram_offset,
     uint8_t *cart);
 void deck_load(deck_t *d, const trackdb_record_t *track, uint32_t fad);
 
-/* Main loop: keep the cart ring topped up from CD. Blocks while it reads. */
-void deck_stream(deck_t *d);
-/* VBlank-IN: refill finished ring segments. */
-void deck_service(deck_t *d);
+/* VBlank-IN: refill finished ring segments of all decks, then move CD reads
+ * along. Runs whatever the main program is doing. */
+void decks_service(deck_t *const decks[], uint32_t count);
 
 void deck_play(deck_t *d);
 void deck_pause(deck_t *d);
 void deck_seek(deck_t *d, uint32_t frame);
 void deck_pitch_set(deck_t *d, int16_t pitch_x100);
+/* Mixer attenuation for this deck (crossfader, channel fader). */
+void deck_fader_set(deck_t *d, uint8_t tl);
+/* Set d's pitch so its tempo matches master's (tempo sync, no phase yet). */
+void deck_sync_to(deck_t *d, const deck_t *master);
+/* Effective tempo in 1/100 BPM. */
+uint32_t deck_bpm_x100(const deck_t *d);
+
+/* Background CD reads: totals, times in VBlanks. Per job: seek = until the
+ * first sector arrives, xfer = from then until the last one is in the cart. */
+typedef struct {
+        uint32_t jobs, blocks, seek_v, xfer_v, polls, empty;
+        uint32_t irq_audio, irq_cd;        /* FRT ticks spent in the VBlank handler */
+        uint32_t copy_v, dma_v;            /* VBlanks with a CD copy / sound DMA running */
+} deck_cd_stats_t;
+extern deck_cd_stats_t deck_cd_stats;
+extern volatile uint32_t deck_vblanks;
+
+
 
 /* Frame now being heard (segment accuracy, ~93 ms). */
 uint32_t deck_position(const deck_t *d);

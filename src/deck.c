@@ -3,6 +3,8 @@
  */
 #include <yaul.h>
 
+#include <assert.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "deck.h"
@@ -30,13 +32,42 @@ static const int16_t ima_step[89] = {
 
 static const int8_t ima_adjust[8] = { -1, -1, -1, -1, 2, 4, 6, 8 };
 
+static void apply_level(deck_t *d);
+static void deck_service(deck_t *d);
+static void stream_service(deck_t *const decks[], uint32_t count);
+static void deck_stream(deck_t *d);
+static void cd_job_cancel(void);
+
+static volatile uint8_t cd_lock;           /* main program is using the CD block */
+static void ima_table_init(void);
+
+/* libyaul's VBlank code uses level 1 (DMA queue) and level 2 (VDP2 registers,
+ * and it clears that level's callback), and level 0 only for VDP1 command
+ * lists. Kretsa doesn't draw with VDP1 yet, so audio takes level 0; when it
+ * does, VDP1 lists must go up by CPU or share the level with the queue. */
+#define AUDIO_DMA_LEVEL  0
+static void dma_end(void *work);
+
+
+
 /* ------------------------------------------------------------------ SCSP */
 
 void deck_audio_init(void)
 {
+        ima_table_init();
         scsp_init();
+        /* The BIOS leaves slots in whatever state its jingle ended: mute and key
+         * off all of them, or they click when a deck sets its level. */
+        for (uint8_t slot = 0; slot < SCSP_SLOT_COUNT; slot++) {
+                scsp_slot_word_set(slot, SCSP_SLOT_WORD_PAN, 0);
+                scsp_slot_word_set(slot, SCSP_SLOT_WORD_EG2, 0x001F);   /* fastest release */
+                scsp_slot_word_set(slot, SCSP_SLOT_WORD_KYONEX, 0);
+        }
+        scsp_slot_kyonex_execute();
+
         /* 512 KB sound RAM (4 Mbit parts), 16-bit DAC, full master volume */
         scsp_mvol_set(scsp_mvol_pack(true, false, 0x0F));
+        scu_dma_level_end_set(AUDIO_DMA_LEVEL, dma_end, NULL);
 }
 
 static uint16_t pitch_word(int16_t pitch_x100)
@@ -82,12 +113,6 @@ static void slots_key(deck_t *d, bool on)
         scsp_slot_kyonex_execute();
 }
 
-static uint8_t playing_segment(const deck_t *d)
-{
-        scsp_mslc_set(d->slot_l);
-        return scsp_ca_get() & (DECK_SEGS - 1);
-}
-
 /* ------------------------------------------------------------------ decoder */
 
 static inline const uint8_t *cart_block(const deck_t *d, uint32_t block)
@@ -95,79 +120,172 @@ static inline const uint8_t *cart_block(const deck_t *d, uint32_t block)
         return d->cart + (block % DECK_CART_BLOCKS) * BLOCK_BYTES;
 }
 
+/* ------------------------------------------------------------------ DMA
+ * The decoder writes to work RAM and SCU DMA copies the result to sound RAM;
+ * transfers are chained from the end interrupt. Measured in Mednafen with
+ * src/bench.c, per 8 KB: 2.0 ms this way (the CPU is halted meanwhile, as the
+ * source is work RAM), 2.4-2.9 ms by CPU writes. From the cart it would also
+ * take 2.0 ms but leave the CPU running: an option if time gets tight. */
+
+#define DMA_QUEUE        64
+#define DMA_CHUNK        0x8000             /* level 0 moves up to 1 MB at once */
+
+typedef struct { uint32_t dst; uint32_t src; uint32_t len; } dma_xfer_t;
+
+static volatile dma_xfer_t dma_q[DMA_QUEUE];
+static volatile uint8_t dma_head, dma_tail;     /* head: next push, tail: next start */
+static volatile bool dma_busy;
+
+static void dma_kick(void)
+{
+        if (dma_busy || dma_tail == dma_head) {
+                return;
+        }
+        const dma_xfer_t x = dma_q[dma_tail];
+        dma_tail = (dma_tail + 1) % DMA_QUEUE;
+
+        /* Not scu_dma_config_set(): it waits on a software flag that only an
+         * interrupt clears, and we may be running with interrupts masked. */
+        volatile uint32_t * const r = (volatile uint32_t *)(0x25FE0000UL + AUDIO_DMA_LEVEL * 0x20);
+        r[4] = 0;                                 /* DnEN: stop */
+        r[0] = CPU_CACHE_THROUGH | x.src;         /* DnR */
+        r[1] = x.dst;                             /* DnW */
+        r[2] = x.len;                             /* DnC */
+        r[3] = 0x00000101;                        /* DnAD: read +4, write +2 (B-bus) */
+        r[5] = 0x00010100 | 7;                    /* DnMD: direct, start on DnEN */
+        dma_busy = true;
+        r[4] = 0x00000101;                        /* DnEN: go */
+}
+
+static void dma_end(void *work __unused)
+{
+        dma_busy = false;
+        dma_kick();
+}
+
+static void dma_push(uint32_t sound_ram, const void *data, uint32_t len)
+{
+        uint32_t src = (uint32_t)data;
+        const uint8_t mask = cpu_intc_mask_get();
+        cpu_intc_mask_set(15);
+        while (len > 0) {
+                const uint32_t n = (len < DMA_CHUNK) ? len : DMA_CHUNK;
+                dma_q[dma_head].dst = 0x25A00000UL + sound_ram;
+                dma_q[dma_head].src = src;
+                dma_q[dma_head].len = n;
+                dma_head = (dma_head + 1) % DMA_QUEUE;
+                sound_ram += n; src += n; len -= n;
+        }
+        cpu_intc_mask_set(mask);
+}
+
+/* Main context only: wait for every queued transfer to land. */
+static void dma_drain(void)
+{
+        const uint8_t mask = cpu_intc_mask_get();
+        cpu_intc_mask_set(15);
+        dma_kick();
+        cpu_intc_mask_set(mask);
+        while (dma_busy || dma_tail != dma_head) { }
+}
+
+/* ------------------------------------------------------------------ decode */
+
+/* Table-driven IMA: per (step index, code), the signed delta and the next
+ * row's byte offset, side by side. The "state" a channel carries is its row
+ * offset (idx * 128), so one add finds the entry and there is nothing to
+ * unpack. (Deltas reach +-61436, so they can't share a word with the index.)
+ * 11 KB, but music stays within a few rows, which fit the 4 KB cache. */
+typedef struct { int32_t delta; uint32_t next; } ima_entry_t;
+static ima_entry_t ima_tab[89 * 16];
+#define IMA_ROW (16 * sizeof(ima_entry_t))
+
+static void ima_table_init(void)
+{
+        for (int32_t idx = 0; idx < 89; idx++) {
+                const int32_t step = ima_step[idx];
+                for (uint32_t code = 0; code < 16; code++) {
+                        int32_t vp = step >> 3;
+                        if (code & 4) vp += step;
+                        if (code & 2) vp += step >> 1;
+                        if (code & 1) vp += step >> 2;
+                        int32_t next = idx + ima_adjust[code & 7];
+                        if (next < 0) next = 0; else if (next > 88) next = 88;
+                        ima_tab[idx * 16 + code].delta = (code & 8) ? -vp : vp;
+                        ima_tab[idx * 16 + code].next = (uint32_t)next * IMA_ROW;
+                }
+        }
+}
+
+/* code8 = code * sizeof(ima_entry_t) */
+static inline __always_inline void ima_frame(int32_t *pred, uint32_t *state, uint32_t code8)
+{
+        const ima_entry_t *e = (const ima_entry_t *)((const uint8_t *)ima_tab + *state + code8);
+        int32_t v = *pred + e->delta;
+
+        if ((int16_t)v != v) v = (v < 0) ? -32768 : 32767;
+        *pred = v;
+        *state = e->next;
+}
 /* Decode up to n frames into l/r (NULL = discard). Pads with silence at the
  * end of the track or when the CD reader hasn't delivered the next block. */
-static void decode(deck_t *d, volatile int16_t *l, volatile int16_t *r, uint32_t n)
+static void decode(deck_t *d, int16_t *l, int16_t *r, uint32_t n)
 {
         while (n > 0) {
                 uint32_t count = 0;
 
                 if (d->frame < d->frames) {
-                        if (d->in_block == 0) {
-                                if (d->decode_block >= d->fill_block) {
-                                        d->stats.underruns++;
-                                } else {
-                                        const uint8_t *h = cart_block(d, d->decode_block);
-                                        d->lp = (int16_t)((h[0] << 8) | h[1]);
-                                        d->li = h[2];
-                                        d->ri = h[3];
-                                        d->rp = (int16_t)((h[4] << 8) | h[5]);
-                                        if (d->li > 88) d->li = 88;
-                                        if (d->ri > 88) d->ri = 88;
-                                }
+                        if (d->in_block == 0 && d->decode_block < d->fill_block) {
+                                const uint8_t *h = cart_block(d, d->decode_block);
+                                d->lp = (int16_t)((h[0] << 8) | h[1]);
+                                d->li = h[2];
+                                d->ri = h[3];
+                                d->rp = (int16_t)((h[4] << 8) | h[5]);
+                                if (d->li > 88) d->li = 88;
+                                if (d->ri > 88) d->ri = 88;
                         }
-                        if (d->in_block != 0 || d->decode_block < d->fill_block) {
+                        if (d->decode_block < d->fill_block) {
                                 count = FRAMES_PER_BLOCK - d->in_block;
                                 if (count > n) count = n;
                                 if (count > d->frames - d->frame) count = d->frames - d->frame;
+                        } else {
+                                d->stats.underruns++;
                         }
                 }
 
                 if (count == 0) {                      /* silence: end or underrun */
                         if (l != NULL) {
-                                for (; n > 0; n--) { *l++ = 0; *r++ = 0; }
+                                memset(l, 0, n * sizeof(*l));
+                                memset(r, 0, n * sizeof(*r));
                         }
                         return;
                 }
 
                 const uint8_t *p = cart_block(d, d->decode_block) + BLOCK_HEADER + d->in_block;
                 int32_t lp = d->lp, rp = d->rp;
-                int32_t li = d->li, ri = d->ri;
+                uint32_t li = (uint32_t)d->li * IMA_ROW, ri = (uint32_t)d->ri * IMA_ROW;
 
-                for (uint32_t i = 0; i < count; i++) {
-                        const uint32_t byte = *p++;
-                        uint32_t code;
-                        int32_t step, vp;
-
-                        code = byte >> 4;
-                        step = ima_step[li];
-                        vp = step >> 3;
-                        if (code & 4) vp += step;
-                        if (code & 2) vp += step >> 1;
-                        if (code & 1) vp += step >> 2;
-                        if (code & 8) { lp -= vp; if (lp < -32768) lp = -32768; }
-                        else          { lp += vp; if (lp > 32767) lp = 32767; }
-                        li += ima_adjust[code & 7];
-                        if (li < 0) li = 0; else if (li > 88) li = 88;
-
-                        code = byte & 15;
-                        step = ima_step[ri];
-                        vp = step >> 3;
-                        if (code & 4) vp += step;
-                        if (code & 2) vp += step >> 1;
-                        if (code & 1) vp += step >> 2;
-                        if (code & 8) { rp -= vp; if (rp < -32768) rp = -32768; }
-                        else          { rp += vp; if (rp > 32767) rp = 32767; }
-                        ri += ima_adjust[code & 7];
-                        if (ri < 0) ri = 0; else if (ri > 88) ri = 88;
-
-                        if (l != NULL) {
-                                *l++ = (int16_t)lp;
-                                *r++ = (int16_t)rp;
-                        }
+                #define FRAME(byte_) do {                                        \
+                        const uint32_t byte__ = (byte_);                         \
+                        ima_frame(&lp, &li, (byte__ >> 1) & 0x78);               \
+                        ima_frame(&rp, &ri, (byte__ << 3) & 0x78);               \
+                        if (l != NULL) { *l++ = (int16_t)lp; *r++ = (int16_t)rp; } \
+                } while (0)
+                uint32_t i = 0;
+                /* Byte steps to a 4-byte boundary (after a seek), then one
+                 * A-bus longword per 4 frames. */
+                for (; i < count && ((uintptr_t)p & 3) != 0; i++) FRAME(*p++);
+                for (; i + 4 <= count; i += 4, p += 4) {
+                        const uint32_t w = *(const uint32_t *)p;
+                        FRAME(w >> 24);
+                        FRAME((w >> 16) & 0xFF);
+                        FRAME((w >> 8) & 0xFF);
+                        FRAME(w & 0xFF);
                 }
+                for (; i < count; i++) FRAME(*p++);
+                #undef FRAME
                 d->lp = (int16_t)lp; d->rp = (int16_t)rp;
-                d->li = (uint8_t)li; d->ri = (uint8_t)ri;
+                d->li = (uint8_t)(li / IMA_ROW); d->ri = (uint8_t)(ri / IMA_ROW);
 
                 d->in_block += count;
                 d->frame += count;
@@ -181,22 +299,28 @@ static void decode(deck_t *d, volatile int16_t *l, volatile int16_t *r, uint32_t
 
 static void fill_segment(deck_t *d, uint8_t seg)
 {
-        volatile int16_t *l = SOUND_RAM(d->ram_l) + seg * DECK_SEG_SAMPLES;
-        volatile int16_t *r = SOUND_RAM(d->ram_r) + seg * DECK_SEG_SAMPLES;
+        /* One staging buffer per ring segment: a transfer still in flight
+         * never shares its source with the segment being decoded. */
+        int16_t *l = d->stage[seg][0];
+        int16_t *r = d->stage[seg][1];
+        const uint32_t at = seg * DECK_SEG_SAMPLES * sizeof(int16_t);
 
         const uint16_t t0 = cpu_frt_count_get();
         d->seg_frame[seg] = d->frame;
         decode(d, l, r, DECK_SEG_SAMPLES);
+        const uint16_t ticks = (uint16_t)(cpu_frt_count_get() - t0);
+
+        dma_push(d->ram_l + at, l, DECK_SEG_SAMPLES * sizeof(int16_t));
+        dma_push(d->ram_r + at, r, DECK_SEG_SAMPLES * sizeof(int16_t));
         if (seg == 0) {
                 /* Guard sample past the loop end, in case LEA is inclusive */
                 SOUND_RAM(d->ram_l)[DECK_RING_SAMPLES] = l[0];
                 SOUND_RAM(d->ram_r)[DECK_RING_SAMPLES] = r[0];
         }
-        const uint16_t ticks = (uint16_t)(cpu_frt_count_get() - t0);
         const uint32_t us = (uint32_t)ticks * 1000 / CPU_FRT_NTSC_320_128_COUNT_1MS;
+        d->stats.decode_us = us;
         if (us > d->stats.decode_us_max) d->stats.decode_us_max = us;
 }
-
 /* ------------------------------------------------------------------ API */
 
 void deck_init(deck_t *d, uint8_t slot_l, uint8_t slot_r, uint32_t ram_offset, uint8_t *cart)
@@ -207,6 +331,9 @@ void deck_init(deck_t *d, uint8_t slot_l, uint8_t slot_r, uint32_t ram_offset, u
         d->ram_l = ram_offset;
         d->ram_r = ram_offset + 0x10000;
         d->cart = cart;
+        /* 64 KB of high work RAM (SCU DMA can't read low work RAM) */
+        d->stage = memalign(16, DECK_SEGS * sizeof(*d->stage));
+        assert(d->stage != NULL);
 
         for (uint32_t i = 0; i <= DECK_RING_SAMPLES; i++) {
                 SOUND_RAM(d->ram_l)[i] = 0;
@@ -214,10 +341,13 @@ void deck_init(deck_t *d, uint8_t slot_l, uint8_t slot_r, uint32_t ram_offset, u
         }
         slot_setup(slot_l, d->ram_l, PAN_HARD_LEFT);
         slot_setup(slot_r, d->ram_r, PAN_HARD_RIGHT);
+        apply_level(d);
 }
 
 void deck_load(deck_t *d, const trackdb_record_t *track, uint32_t fad)
 {
+        cd_lock++;
+        cd_job_cancel();
         deck_pause(d);
         d->track = track;
         d->fad = fad;
@@ -225,45 +355,219 @@ void deck_load(deck_t *d, const trackdb_record_t *track, uint32_t fad)
         d->frames = track->frames;
         d->fill_block = 0;
         d->decode_block = 0;
+        apply_level(d);
         deck_seek(d, 0);
+        cd_lock--;
 }
 
-void deck_stream(deck_t *d)
+/* Background CD reads: one at a time, for one deck. Every VBlank,
+ * stream_service() starts one or collects the sectors that arrived, so the
+ * decks stay fed whatever the main program is busy with. CD commands cost
+ * ~20 us each; the data itself moves by DMA. Code that uses the CD block
+ * from the main program holds cd_lock. */
+static struct {
+        deck_t *deck;                      /* NULL = idle */
+        uint32_t block;                    /* next block to receive */
+        uint32_t left;                     /* blocks still to come */
+        uint32_t copying;                  /* blocks the DMAC is copying now */
+        uint32_t size, t_start, t_first;
+        uint32_t empty_at;                 /* VBlank of the last empty poll */
+} cd_job;
+
+deck_cd_stats_t deck_cd_stats;
+
+static uint32_t stream_span(const deck_t *d, uint32_t max)
 {
-        if (d->track == NULL) {
-                return;
-        }
         const uint32_t fb = d->fill_block;
         const uint32_t limit = d->decode_block + DECK_CART_BLOCKS - 1; /* keep the block in use */
-        if (fb >= d->blocks || fb >= limit) {
-                return;
+        if (d->track == NULL || fb >= d->blocks || fb >= limit) {
+                return 0;
         }
-        uint32_t n = DECK_READ_BLOCKS;
+        uint32_t n = max;
         if (n > d->blocks - fb) n = d->blocks - fb;
         if (n > limit - fb) n = limit - fb;
         if (n > DECK_CART_BLOCKS - (fb % DECK_CART_BLOCKS)) n = DECK_CART_BLOCKS - (fb % DECK_CART_BLOCKS);
+        return n;
+}
 
-        uint8_t *dst = d->cart + (fb % DECK_CART_BLOCKS) * BLOCK_BYTES;
+static uint8_t *cart_slot(const deck_t *d, uint32_t block)
+{
+        return d->cart + (block % DECK_CART_BLOCKS) * BLOCK_BYTES;
+}
+
+/* Blocking read, used to prime a seek (with cd_lock held). Cancels any
+ * background read, since it resets the CD block's buffer; that deck's read
+ * is simply redone later. */
+static void deck_stream(deck_t *d)
+{
+        cd_job_cancel();
+        const uint32_t n = stream_span(d, DECK_PRIME_BLOCKS);
+        if (n == 0) {
+                return;
+        }
         d->stats.cd_reads++;
-        if (cd_block_sectors_read(d->fad + fb, dst, n * BLOCK_BYTES) != 0) {
+        if (cd_block_sectors_read(d->fad + d->fill_block, cart_slot(d, d->fill_block), n * BLOCK_BYTES) != 0) {
                 d->stats.cd_errors++;
                 return;
         }
-        d->fill_block = fb + n;
+        d->fill_block = d->fill_block + n;
 }
 
-void deck_service(deck_t *d)
+static void cd_job_start(deck_t *d, uint32_t n)
 {
-        if (!d->active) {
+        d->stats.cd_reads++;
+        if (cd_block_cmd_selector_reset(0, 0) != 0 ||
+            cd_block_cmd_cd_dev_connection_set(0) != 0 ||
+            cd_block_cmd_disk_play(0, d->fad + d->fill_block, n) != 0) {
+                d->stats.cd_errors++;
                 return;
         }
-        const uint8_t play = playing_segment(d);
-        while (d->write_seg != play) {
+        cd_job.deck = d;
+        cd_job.block = d->fill_block;
+        cd_job.left = n;
+        cd_job.size = n;
+        cd_job.t_start = deck_vblanks;
+        cd_job.t_first = 0;
+        cd_job.copying = 0;
+}
+
+#define CD_HIRQ       (*(volatile uint16_t *)0x25890008UL)
+#define CD_HIRQ_DRDY  0x0002
+#define CD_DATA32     0x25818000UL         /* CD block data port, 32-bit */
+#define CD_DMAC_CH    0
+
+static bool cd_copy_running(void)
+{
+        /* SH7604 CHCR0: bit 0 DE (enabled), bit 1 TE (transfer ended) */
+        const uint32_t chcr = *(volatile uint32_t *)0xFFFFFF8CUL;
+        return (chcr & 3) == 1;
+}
+
+/* Collect a finished sector copy, if any. Returns false while it runs. */
+static bool cd_copy_finish(void)
+{
+        if (cd_job.copying == 0) {
+                return true;
+        }
+        if (cd_copy_running()) {
+                return false;
+        }
+        cd_block_cmd_data_transfer_end();
+        cd_job.block += cd_job.copying;
+        cd_job.left -= cd_job.copying;
+        cd_job.copying = 0;
+        cd_job.deck->fill_block = cd_job.block;
+        if (cd_job.left == 0) {
+                deck_cd_stats.jobs++;
+                deck_cd_stats.blocks += cd_job.size;
+                deck_cd_stats.seek_v += cd_job.t_first - cd_job.t_start;
+                deck_cd_stats.xfer_v += deck_vblanks - cd_job.t_first;
+        }
+        return true;
+}
+
+static void cd_job_cancel(void)
+{
+        if (cd_job.deck != NULL) {
+                while (!cd_copy_finish()) { }
+                cd_job.deck = NULL;
+        }
+}
+
+static void cd_job_poll(void)
+{
+        deck_t * const d = cd_job.deck;
+
+        if (!cd_copy_finish()) {
+                return;
+        }
+        if (cd_job.left == 0) {
+                cd_job.deck = NULL;
+                return;
+        }
+        /* Nothing arrived last time: ask again next VBlank, not every pass */
+        if (cd_job.empty_at == deck_vblanks) {
+                return;
+        }
+        uint32_t ready = cd_block_cmd_sector_number_get(0);
+        deck_cd_stats.polls++;
+        if (ready == 0) {
+                deck_cd_stats.empty++;
+                cd_job.empty_at = deck_vblanks;
+                return;
+        }
+        if (cd_job.t_first == 0) cd_job.t_first = deck_vblanks;
+        if (ready > cd_job.left) ready = cd_job.left;
+        if (ready > CD_COPY_SECTORS) ready = CD_COPY_SECTORS;
+
+        CD_HIRQ = (uint16_t)~CD_HIRQ_DRDY;
+        if (cd_block_cmd_sector_data_get_delete(0, 0, ready) != 0) {
+                d->stats.cd_errors++;
+                cd_job.deck = NULL;
+                return;
+        }
+        for (uint32_t i = 0; (CD_HIRQ & CD_HIRQ_DRDY) == 0; i++) {
+                if (i > 100000) {
+                        d->stats.cd_errors++;
+                        cd_block_cmd_data_transfer_end();
+                        cd_job.deck = NULL;
+                        return;
+                }
+        }
+        /* CD block -> cart by SH-2 DMA in the background (both are on the
+         * A-bus, which SCU DMA can't do). Cycle-steal, so the CPU runs on. */
+        const cpu_dmac_cfg_t cfg = {
+                .channel  = CD_DMAC_CH,
+                .src_mode = CPU_DMAC_SOURCE_FIXED,
+                .src      = CD_DATA32,
+                .dst_mode = CPU_DMAC_DESTINATION_INCREMENT,
+                .dst      = (uint32_t)cart_slot(d, cd_job.block),
+                .len      = ready * BLOCK_BYTES,
+                .stride   = CPU_DMAC_STRIDE_4_BYTES,
+                .bus_mode = CPU_DMAC_BUS_MODE_CYCLE_STEAL
+        };
+        cpu_dmac_channel_config_set(&cfg);
+        cpu_dmac_channel_start(CD_DMAC_CH);
+        cd_job.copying = ready;
+}
+
+volatile uint32_t deck_vblanks;
+
+/* VBlank-IN. The SCSP reports the play position of one slot at a time (MSLC
+ * selects, CA reads), and CA only follows a new MSLC after the next sample.
+ * Reading straight after switching returns the OTHER deck's position, so each
+ * VBlank handles one deck and then selects the next: the value has a whole
+ * frame to settle. With two decks each is checked every 33 ms; a segment
+ * lasts 93 ms (86 ms at +8 %). */
+void decks_service(deck_t *const decks[], uint32_t count)
+{
+        static uint8_t monitored;
+        const uint16_t t0 = cpu_frt_count_get();
+        deck_t * const d = decks[monitored];
+
+        deck_vblanks++;
+        if (d->active && deck_vblanks - d->start_vblank >= 2) {
+                d->play_seg = scsp_ca_get() & (DECK_SEGS - 1);
+                deck_service(d);
+        }
+        monitored = (monitored + 1) % count;
+        scsp_mslc_set(decks[monitored]->slot_l);
+        dma_kick();
+        const uint16_t t1 = cpu_frt_count_get();
+        stream_service(decks, count);
+        const uint16_t t2 = cpu_frt_count_get();
+        deck_cd_stats.irq_audio += (uint16_t)(t1 - t0);
+        deck_cd_stats.irq_cd += (uint16_t)(t2 - t1);
+        if (cd_job.copying != 0) deck_cd_stats.copy_v++;
+        if (dma_busy) deck_cd_stats.dma_v++;
+}
+static void deck_service(deck_t *d)
+{
+        while (d->write_seg != d->play_seg) {
                 fill_segment(d, d->write_seg);
                 d->write_seg = (d->write_seg + 1) & (DECK_SEGS - 1);
         }
 }
-
 static void start(deck_t *d)
 {
         /* Prime three segments, start both slots together at segment 0 */
@@ -274,6 +578,9 @@ static void start(deck_t *d)
         const uint16_t pw = pitch_word(d->pitch_x100);
         scsp_slot_word_set(d->slot_l, SCSP_SLOT_WORD_OCT_FNS, pw);
         scsp_slot_word_set(d->slot_r, SCSP_SLOT_WORD_OCT_FNS, pw);
+        dma_drain();                       /* the first segments must be in place */
+        d->play_seg = 0;
+        d->start_vblank = deck_vblanks;
         slots_key(d, true);
         d->active = true;
 }
@@ -303,6 +610,7 @@ void deck_seek(deck_t *d, uint32_t frame)
 {
         const bool was_playing = d->playing;
 
+        cd_lock++;
         if (was_playing) {
                 d->active = false;
                 slots_key(d, false);
@@ -313,8 +621,10 @@ void deck_seek(deck_t *d, uint32_t frame)
         const uint32_t block = frame / FRAMES_PER_BLOCK;
 
         /* Still in the cart ring? Then no CD access: instant. */
-        const uint32_t oldest = (d->fill_block >= DECK_CART_BLOCKS) ? d->fill_block - DECK_CART_BLOCKS + 1 : 0;
+        const uint32_t end = d->fill_block + (cd_job.deck == d ? cd_job.left : 0); /* a running read will overwrite up to here */
+        const uint32_t oldest = (end >= DECK_CART_BLOCKS) ? end - DECK_CART_BLOCKS + 1 : 0;
         if (block < oldest || block >= d->fill_block) {
+                cd_job_cancel();                   /* before fill_block moves: finishing sets it */
                 d->fill_block = block;
                 d->decode_block = block;
                 deck_stream(d);                    /* blocking: first 16 blocks */
@@ -323,6 +633,8 @@ void deck_seek(deck_t *d, uint32_t frame)
         d->in_block = 0;
         d->frame = block * FRAMES_PER_BLOCK;
         decode(d, NULL, NULL, frame - d->frame);   /* run up to the exact frame */
+
+        cd_lock--;
 
         if (was_playing) {
                 start(d);
@@ -337,12 +649,82 @@ void deck_pitch_set(deck_t *d, int16_t pitch_x100)
         scsp_slot_word_set(d->slot_r, SCSP_SLOT_WORD_OCT_FNS, pw);
 }
 
+static void apply_level(deck_t *d)
+{
+        int32_t tl = DECK_TL_OFF;
+
+        if (d->fader_tl < DECK_TL_OFF) {
+                /* autogain is dB in 8.8; one TL step is 0.375 dB = 96/256 */
+                const int32_t gain = (d->track != NULL) ? d->track->gain_db_8_8 : 0;
+                tl = DECK_HEADROOM_TL - gain / 96 + d->fader_tl;
+                if (tl < 0) tl = 0;
+                if (tl > DECK_TL_OFF) tl = DECK_TL_OFF;
+        }
+        scsp_slot_word_set(d->slot_l, SCSP_SLOT_WORD_TL, (uint16_t)tl);
+        scsp_slot_word_set(d->slot_r, SCSP_SLOT_WORD_TL, (uint16_t)tl);
+}
+
+void deck_fader_set(deck_t *d, uint8_t tl)
+{
+        d->fader_tl = tl;
+        apply_level(d);
+}
+
+uint32_t deck_bpm_x100(const deck_t *d)
+{
+        if (d->track == NULL) {
+                return 0;
+        }
+        return (uint32_t)(((uint64_t)d->track->bpm_16_16 * (uint32_t)(10000 + d->pitch_x100) / 100 + 32768) >> 16);
+}
+
+void deck_sync_to(deck_t *d, const deck_t *master)
+{
+        if (d->track == NULL || master->track == NULL || d->track->bpm_16_16 == 0) {
+                return;
+        }
+        /* bpm_d * (1 + p_d) = bpm_m * (1 + p_m), in 1/100 % */
+        const int64_t target = (int64_t)master->track->bpm_16_16 * (10000 + master->pitch_x100);
+        int32_t p = (int32_t)((target + d->track->bpm_16_16 / 2) / d->track->bpm_16_16) - 10000;
+        if (p > 800) p = 800;
+        if (p < -800) p = -800;
+        deck_pitch_set(d, (int16_t)p);
+}
+
+static void stream_service(deck_t *const decks[], uint32_t count)
+{
+        if (cd_lock != 0) {
+                return;
+        }
+        if (cd_job.deck != NULL) {
+                cd_job_poll();
+                if (cd_job.deck != NULL) {
+                        return;
+                }
+        }
+        deck_t *pick = NULL;
+        uint32_t least = DECK_CART_BLOCKS - DECK_READ_BLOCKS;  /* full enough: let it drain a bit */
+
+        for (uint32_t i = 0; i < count; i++) {
+                const uint32_t buffered = decks[i]->fill_block - decks[i]->decode_block;
+                if (stream_span(decks[i], 1) > 0 && buffered < least) {
+                        least = buffered;
+                        pick = decks[i];
+                }
+        }
+        if (pick != NULL) {
+                /* While any deck is low, take turns quickly; long reads (fewer
+                 * seeks) are for topping up. */
+                cd_job_start(pick, stream_span(pick, least < DECK_LOW_BLOCKS ? DECK_PRIME_BLOCKS : DECK_READ_BLOCKS));
+        }
+}
+
 uint32_t deck_position(const deck_t *d)
 {
         if (!d->active) {
                 return d->frame;
         }
-        return d->seg_frame[playing_segment(d)];
+        return d->seg_frame[d->play_seg];
 }
 
 uint32_t deck_buffered_x10(const deck_t *d)
