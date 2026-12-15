@@ -32,10 +32,16 @@ else()
     set(library_dirs "${KRETSA_LIBRARY_DIR}")
 endif()
 
+option(KRETSA_SELFTEST "Play a fixed script for tools/verify_playback.py instead of reading the pad" OFF)
+
 add_executable(kretsa
     src/main.c
+    src/deck.c
 )
 target_include_directories(kretsa PRIVATE src)
+if(KRETSA_SELFTEST)
+    target_compile_definitions(kretsa PRIVATE KRETSA_SELFTEST)
+endif()
 target_compile_options(kretsa PRIVATE
     -Wall -Wextra -Wshadow -Wduplicated-cond -Wduplicated-branches
     -Wnull-dereference -Wno-format -Wno-main)
