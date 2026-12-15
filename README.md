@@ -21,6 +21,7 @@ cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md
 | `tools/check_grids.py` | Compares the beatgrids with the kicks in the music |
 | `tools/dsp/eq.py` | The mixer's EQ and filter: DSP assembler, simulator and tables |
 | `tools/verify_eq.py` | Checks a recording of the EQ self-test against the simulation |
+| `tools/verify_jumps.py` | Checks a recording of the jump self-test: timing, gaps, beats |
 | `tools/verify_loops.py` | Checks a recording of the loop self-test, joins included |
 | `tools/verify_loading.py` | Checks a recording of the loading self-test for gaps and damage |
 | `tools/verify_playback.py` | Checks a Mednafen recording of the self-test build against the track |
@@ -76,6 +77,10 @@ down, double-click to centre. GAIN is ±12 dB; HI, MID and LOW go from silent to
 +6 dB, and clicking their names kills the band; FLT is a low-pass to the left
 and a high-pass to the right.
 
+Jumps (hot cues, overview, CUP) keep the beat: the other deck's with SYNC on,
+else the one the deck was on. Places not in the RAM cart take about 0.6 s; the
+deck plays on until then.
+
 Loops: 1/2 to 32 loop that many beats from the nearest beat; another length
 changes the running loop, the lit one ends it. Or click IN, then OUT; OUT again
 ends it. Ends snap to the beatgrid. Hot cues that hold a loop (green) start it.
@@ -106,7 +111,8 @@ a reference decode. 1 = one deck (pitch, seek, pause), 2 = two decks
 (crossfader, mix, beat sync: how many ms the beats are apart). 4 = loading tracks
 on B while both play (check it with `tools/verify_loading.py`), timings in the
 status bar. 5 = EQ and filter (`tools/verify_eq.py`), 6 = loops (`tools/verify_loops.py`,
-3 minutes of recording). 1, 2, 4 and 6 bypass the EQ so
+3 minutes of recording), 7 = jumps (`tools/verify_jumps.py`). 1, 2, 4, 6 and 7
+bypass the EQ so
 that samples can be compared exactly. 3 presses buttons on a schedule; check its end state
 by eye (see `pad_script()` in `src/main.c`).
 

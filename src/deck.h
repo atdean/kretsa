@@ -100,7 +100,7 @@ typedef struct deck {
         /* the track being loaded, next to the one still playing */
         struct {
                 const trackdb_record_t *volatile track;   /* NULL = none */
-                uint32_t fad, origin, need;
+                uint32_t fad, origin, need, first;        /* blocks first to need - 1 */
                 volatile uint32_t got;
         } next;
         bool swapping;                     /* new track set up, old one still heard */
@@ -130,6 +130,11 @@ void deck_init(deck_t *d, uint8_t first_slot, uint32_t ram_offset, uint8_t *cart
  * deck was playing, else deck_seek(). */
 void deck_load_begin(deck_t *d, const trackdb_record_t *track, uint32_t fad);
 bool deck_load_ready(const deck_t *d);
+/* The same for a far jump in the deck's own track: is the audio around this
+ * frame in the cart? If not, read it in the background, then commit. */
+bool deck_has(const deck_t *d, uint32_t frame);
+void deck_jump_begin(deck_t *d, uint32_t frame);
+void deck_load_cancel(deck_t *d);
 void deck_load_commit(deck_t *d);
 
 /* Read a file in the background, after anything the decks need. dst must have
@@ -151,9 +156,14 @@ void deck_play(deck_t *d);                 /* from where it is */
 void deck_pause(deck_t *d);
 void deck_seek(deck_t *d, uint32_t frame); /* keeps playing if it was */
 /* Play from a frame, gapless if already playing. With ref (a playing deck),
- * shift the point by up to half a beat so the two decks' beats coincide.
+ * shift the point by up to half a beat so the two decks' beats coincide; ref
+ * may be d itself: it keeps the beat it had. Blocks for half a second if the
+ * audio isn't in the cart (see deck_has).
  * Returns once it is prepared; it happens up to a tenth of a second later. */
 void deck_start(deck_t *d, uint32_t frame, const deck_t *ref);
+/* The same, looping from that frame on. False if the loop isn't possible (see
+ * deck_loop_set): then it plays without. */
+bool deck_start_loop(deck_t *d, uint32_t frame, uint32_t length, const deck_t *ref);
 /* Loop from start up to end; a deck already past the end moves back by whole
  * loops, so it stays in time. Replaces any loop. False (nothing changes) if it
  * is too short or long, or its start is no longer in the cart. Jumping out of

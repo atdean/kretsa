@@ -60,6 +60,7 @@ add_executable(kretsa
     src/main.c
     src/deck.c
     src/dsp.c
+    src/irq.c
     src/ui.c
     src/bench.c
     "${ui_dir}/ui_gen.h"
@@ -73,7 +74,7 @@ if(KRETSA_BENCH)
 endif()
 if(KRETSA_SELFTEST)
     target_compile_definitions(kretsa PRIVATE KRETSA_SELFTEST=${KRETSA_SELFTEST})
-    if(KRETSA_SELFTEST MATCHES "^[1246]$")   # these compare exact samples: bypass the EQ
+    if(KRETSA_SELFTEST MATCHES "^[12467]$")   # these compare exact samples: bypass the EQ
         target_compile_definitions(kretsa PRIVATE DECK_DIRECT)
     endif()
 endif()

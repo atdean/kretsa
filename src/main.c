@@ -20,6 +20,7 @@
 
 #include "deck.h"
 #include "dsp.h"
+#include "irq.h"
 #include "trackdb.h"
 #include "ui.h"
 
@@ -163,6 +164,13 @@ static uint32_t __unused nearest_cue(const deck_t *d)
         return (uint32_t)best;
 }
 
+/* A new track is on its way to the deck (or a far jump: then not `loading`) */
+static bool jumping(uint8_t i);
+static bool __unused loading(uint8_t i)
+{
+        return decks[i]->next.track != NULL && !jumping(i);
+}
+
 /* ------------------------------------------------------------------ sync
  * One deck can follow the other: ui.synced[i] means deck i follows. Its tempo
  * is matched, starts and jumps land on the beat, and deck_follow() holds it
@@ -174,10 +182,6 @@ static const deck_t * __attribute__((unused)) beat_ref(uint8_t i)
         return (ui.synced[0] || ui.synced[1]) ? decks[i ^ 1] : NULL;
 }
 
-static bool __unused loading(uint8_t i)
-{
-        return decks[i]->next.track != NULL;
-}
 
 static void sync_off(void)
 {
@@ -216,8 +220,11 @@ static void sync_update(void)
                         notify("Sync off: the tempos are more than 8 %c apart", '%');
                 } else if (!loading(i)) {
                         const int32_t e = deck_beat_error(d, m);
-                        if (e > 2000 || e < -2000) deck_start(d, deck_position(d), m);  /* 45 ms: too far to steer */
-                        else deck_follow(d, m);
+                        if (e > 2000 || e < -2000) {       /* 45 ms: too far to steer */
+                                if (!jumping(i)) deck_start(d, deck_position(d), m);
+                        } else {
+                                deck_follow(d, m);
+                        }
                 }
         }
 }
@@ -225,11 +232,14 @@ static void sync_update(void)
  * Ends snap to the beatgrid, so a loop keeps time with the other deck. */
 static uint32_t loop_in_at[2];
 
+static void no_loop(void)
+{
+        notify("No room for that loop: up to 33 seconds, inside the track");
+}
+
 static void __unused loop_go(uint8_t i, uint32_t start, uint32_t end)
 {
-        if (!deck_loop_set(decks[i], start, end)) {
-                notify("No room for that loop: up to 33 seconds, inside the track");
-        }
+        if (!deck_loop_set(decks[i], start, end)) no_loop();
 }
 
 /* Loop buttons: this many half beats from the nearest beat. While a loop runs
@@ -279,17 +289,70 @@ static void __unused loop_out(uint8_t i)
         }
 }
 
+/* ------------------------------------------------------------------ jumps
+ * Audio that is in the cart plays at once. Anything further away is read in
+ * the background while the deck plays on where it is, and then it jumps. */
+static struct {
+        bool on, play;
+        uint32_t frame, loop;              /* loop: length to loop from there, 0 = none */
+} jumps[2];
+
+/* What a jump keeps time with: the other deck if they are synced, else the
+ * beat this deck is on now, so a mix matched by hand stays matched. */
+static const deck_t *jump_ref(uint8_t i)
+{
+        const deck_t *o = beat_ref(i);
+        if (o != NULL && o->playing && deck_can_align(decks[i], o)) return o;
+        return decks[i]->playing ? decks[i] : NULL;
+}
+
+static bool jumping(uint8_t i)
+{
+        return jumps[i].on;
+}
+
+static void jump_now(uint8_t i)
+{
+        deck_t *d = decks[i];
+
+        jumps[i].on = false;
+        if (jumps[i].play) {
+                if (!deck_start_loop(d, jumps[i].frame, jumps[i].loop, jump_ref(i)) && jumps[i].loop != 0) no_loop();
+        } else {
+                deck_seek(d, jumps[i].frame);
+                if (jumps[i].loop != 0) loop_go(i, jumps[i].frame, jumps[i].frame + jumps[i].loop);
+        }
+}
+
+static void jump_cancel(uint8_t i)
+{
+        if (jumps[i].on) deck_load_cancel(decks[i]);
+        jumps[i].on = false;
+}
+
+static void __unused jump(uint8_t i, uint32_t frame, bool play, uint32_t loop)
+{
+        jump_cancel(i);
+        jumps[i].frame = frame;
+        jumps[i].play = play;
+        jumps[i].loop = loop;
+        if (deck_has(decks[i], frame)) {
+                jump_now(i);
+        } else {
+                jumps[i].on = true;
+                deck_jump_begin(decks[i], frame);
+        }
+}
+
 /* Jump to a hot cue; a stored loop starts looping. */
 static bool __unused hotcue(uint8_t i, int8_t n)
 {
-        deck_t *d = decks[i];
+        const deck_t *d = decks[i];
 
         for (uint32_t k = 0; k < d->track->cue_count; k++) {
                 const trackdb_cue_t *q = &d->track->cues[k];
                 if (q->hotcue != n) continue;
-                if (d->playing) deck_start(d, q->start_frame, beat_ref(i));
-                else deck_seek(d, q->start_frame);
-                if (q->type == CUE_TYPE_LOOP) loop_go(i, q->start_frame, q->start_frame + q->length_frames);
+                jump(i, q->start_frame, d->playing, q->type == CUE_TYPE_LOOP ? q->length_frames : 0);
                 return true;
         }
         return false;
@@ -319,6 +382,7 @@ static bool load_begin(uint8_t i, const trackdb_record_t *t)
                 notify("That track's audio file is missing from the disc");
                 return false;
         }
+        jump_cancel(i);
         loads[i].begun = vblanks;
         deck_load_begin(decks[i], t, adp->starting_fad);
         return true;
@@ -330,7 +394,10 @@ static void load_update(void)
         for (uint8_t i = 0; i < 2; i++) {
                 deck_t * const d = decks[i];
 
-                if (deck_load_ready(d)) {
+                if (jumps[i].on && deck_load_ready(d)) {
+                        deck_load_commit(d);
+                        jump_now(i);
+                } else if (deck_load_ready(d)) {
                         const bool resume = d->playing || d->launch_set, linked = ui.synced[0] || ui.synced[1];
 
                         cd_file_cancel(&loads[i].wfm);
@@ -388,6 +455,7 @@ static void load_update(void)
  * KRETSA_SELFTEST=5, EQ: A plays T000 from 1:00; every 4 s the next setting in
  *   eq_script. tools/verify_eq.py compares with the simulated filters.
  * KRETSA_SELFTEST=6, loops: see loop_script; tools/verify_loops.py checks it.
+ * KRETSA_SELFTEST=7, jumps: see loop_script; tools/verify_jumps.py checks it.
  * KRETSA_SELFTEST=3 scripts button presses instead: see pad_script().      */
 #if KRETSA_SELFTEST == 5
 static const int8_t eq_script[][4] = {     /* low, mid, hi, filter */
@@ -396,11 +464,21 @@ static const int8_t eq_script[][4] = {     /* low, mid, hi, filter */
 };
 #endif
 
-#if KRETSA_SELFTEST == 6
+#if KRETSA_SELFTEST == 6 || KRETSA_SELFTEST == 7
 /* A plays T000 from 1:00, alone; at 36 s B (T001, from 1:00) syncs to it and is
  * the one heard. Actions: n > 0 = loop button n (half beats), or: */
-enum { T_IN = -1, T_OUT = -2, T_B = -3, T_HEAR = -4, T_CUE = -5 };
+enum { T_IN = -1, T_OUT = -2, T_B = -3, T_HEAR = -4, T_CUE = -5, T_SYNC = -6, T_FREE = -7, T_JUMP_A = -8,
+        T_HOT = -20 /* and up: hot cue 1, 2 ... */ };
 static const struct { uint8_t at, deck; int8_t act; } loop_script[] = {
+#if KRETSA_SELFTEST == 7   /* B's hot cues 2, 4, 5 and 8 are too far apart to be in the cart together */
+        { 4, 1, T_B },
+        { 10, 1, T_HOT + 1 }, { 20, 1, T_HOT + 4 }, { 30, 1, T_HOT + 7 }, { 40, 1, T_HOT + 4 },
+        { 50, 1, T_HOT + 4 },                                               /* still in the cart */
+        { 56, 1, T_HOT + 7 }, { 57, 1, T_HOT + 4 }, { 58, 1, T_HOT + 1 }, { 59, 1, T_HOT + 3 },
+        { 70, 1, T_FREE }, { 72, 1, T_HOT + 1 }, { 82, 1, T_HOT + 4 }, { 92, 1, T_HOT + 4 },
+        { 100, 1, T_SYNC }, { 106, 0, T_JUMP_A }, { 116, 0, T_HEAR }        /* the leading deck jumps */
+};
+#else
         { 4, 0, 8 },            /* 4 beats ... */
         { 10, 0, 1 },           /* ... cut to a half ... */
         { 13, 0, 16 },          /* ... grown to 8 ... */
@@ -412,6 +490,7 @@ static const struct { uint8_t at, deck; int8_t act; } loop_script[] = {
         { 57, 1, 64 }, { 58, 0, T_HEAR }, { 58, 0, T_IN }, { 83, 0, T_OUT },
         { 120, 1, T_HEAR }, { 140, 1, T_CUE }   /* ... and one the cart doesn't hold yet */
 };
+#endif
 #endif
 
 static void selftest(void)
@@ -437,7 +516,7 @@ static void selftest(void)
                 ui.knob[0][UI_FILTER] = e[3];
                 knobs_set(0);
         }
-#elif KRETSA_SELFTEST == 6
+#elif KRETSA_SELFTEST == 6 || KRETSA_SELFTEST == 7
         if (step < sizeof(loop_script) / sizeof(loop_script[0]) && t >= 60U * loop_script[step].at) {
                 const uint8_t i = loop_script[step].deck;
                 const int8_t act = loop_script[step++].act;
@@ -445,9 +524,13 @@ static void selftest(void)
                 else if (act == T_OUT) loop_out(i);
                 else if (act == T_HEAR) xfade_set(i ? XFADE_MAX : 0);
                 else if (act == T_CUE) hotcue(i, 4);
+                else if (act == T_FREE) sync_off();
+                else if (act == T_SYNC) sync_on(i);
+                else if (act == T_JUMP_A) jump(0, 44100 * 200, true, 0);
+                else if (act < T_JUMP_A) hotcue(i, (int8_t)(act - T_HOT));
                 else if (act == T_B) {
                         sync_on(1);
-                        deck_start(&deck_b, 44100 * 60, &deck_a);
+                        jump(1, 44100 * 60, true, 0);
                         xfade_set(XFADE_MAX);
                 } else loop_beats(i, (uint32_t)act);
         }
@@ -567,11 +650,12 @@ static void pad_sample(void)
         pad_taps |= pad.held.raw;
 }
 
-static void stop_at_cue(deck_t *d)
+static void stop_at_cue(uint8_t i)
 {
-        const uint32_t cue = nearest_cue(d);
-        deck_pause(d);
-        deck_seek(d, cue);
+        const uint32_t cue = nearest_cue(decks[i]);
+        jump_cancel(i);
+        deck_pause(decks[i]);
+        jump(i, cue, false, 0);
 }
 static void click(const ui_control_t *c)
 {
@@ -582,19 +666,27 @@ static void click(const ui_control_t *c)
             c->action == UI_LOOP_IN || c->action == UI_LOOP_OUT || c->action == UI_LOOP)) {
                 return;                            /* about to change tracks anyway */
         }
+        if (jumps[c->deck].on && (c->action == UI_LOOP_IN || c->action == UI_LOOP_OUT || c->action == UI_LOOP)) {
+                return;                            /* not here any more, not there yet */
+        }
         switch (c->action) {
         case UI_FOCUS:
                 ui.focus = c->deck;
                 break;
         case UI_PLAY:
+                if (jumps[c->deck].on && !d->playing) {
+                        jumps[c->deck].play ^= true;       /* it will start there */
+                        break;
+                }
+                jump_cancel(c->deck);
                 if (d->playing) deck_pause(d);
                 else deck_start(d, deck_position(d), beat_ref(c->deck));
                 break;
         case UI_CUE:
-                stop_at_cue(d);
+                stop_at_cue(c->deck);
                 break;
         case UI_CUE_PLAY:
-                deck_start(d, nearest_cue(d), beat_ref(c->deck));
+                jump(c->deck, nearest_cue(d), true, 0);
                 break;
         case UI_SYNC:
                 if (ui.synced[c->deck]) sync_off(); else sync_on(c->deck);
@@ -618,9 +710,9 @@ static void click(const ui_control_t *c)
         case UI_SEEK: {
                 int32_t px = click_x - (c->x + 1);
                 if (px < 0) px = 0;
-                const uint32_t at = (uint32_t)((uint64_t)px * d->frames / 230);
-                if (d->playing) deck_start(d, at, beat_ref(c->deck));
-                else deck_seek(d, at);
+                uint32_t at = (uint32_t)((uint64_t)px * d->frames / 230);
+                if (at >= d->frames) at = d->frames - 1;
+                jump(c->deck, at, d->playing, 0);
                 break;
         }
         case UI_TEMPO:
@@ -724,8 +816,8 @@ static void controls(void)
         if (taps & B_B) ui.focus ^= 1;
         deck_t *d = decks[ui.focus];
         if ((taps & B_A) && !loading(ui.focus)) {
-                if (d->playing) stop_at_cue(d);
-                else deck_start(d, nearest_cue(d), beat_ref(ui.focus));
+                if (d->playing) stop_at_cue(ui.focus);
+                else jump(ui.focus, nearest_cue(d), true, 0);
         }
 
         if (taps & B_C) {
@@ -770,7 +862,7 @@ static void status_line(void)
         for (uint32_t i = 0; i < ui.db->count; i++) {
                 secs += track_at(ui.db, i)->frames / track_at(ui.db, i)->sample_rate;
         }
-#if defined(KRETSA_SELFTEST) && KRETSA_SELFTEST == 4
+#if defined(KRETSA_SELFTEST) && (KRETSA_SELFTEST == 4 || KRETSA_SELFTEST == 7)
         snprintf(s, sizeof(s), "ready after (frames): audio %lu cover %lu waveform %lu \x7f longest freeze %lu \x7f buffers %lu / %lu s \x7f underruns %lu",
             loads[1].audio_v, loads[1].cover_v, loads[1].wfm_v, longest_pass, deck_buffered_x10(&deck_a) / 10,
             deck_buffered_x10(&deck_b) / 10, deck_a.stats.underruns + deck_b.stats.underruns);
@@ -832,7 +924,7 @@ int main(void)
         deck_play(&deck_a);
         deck_play(&deck_b);
 #elif defined(SCRIPTED)
-        if (KRETSA_SELFTEST == 5 || KRETSA_SELFTEST == 6) {
+        if (KRETSA_SELFTEST >= 5) {
                 deck_seek(&deck_a, 44100 * 60);
                 xfade_set(0);
         }
@@ -918,4 +1010,5 @@ void user_init(void)
 
         vdp_sync_vblank_in_set(vblank_in, NULL);
         vdp_sync_vblank_out_set(vblank_out, NULL);
+        irq_guard_init();              /* after everything that installs a handler */
 }

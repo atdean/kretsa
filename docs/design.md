@@ -118,5 +118,11 @@ of the sound, so a change that makes decoded audio wrong re-decodes into the
 idle bank and swaps at the frame the deck will have reached. The cart keeps the
 last 2.2 s played, and everything from a loop's start (or a pending IN) on.
 
+Far jumps load like a new track does: into the part of the cart ring already
+played, in the background, then the deck switches banks on the beat.
+
+SCU interrupts go through the BIOS, which doesn't save MACH/MACL. `src/irq.c`
+wraps the handlers; anything that installs another one must do the same.
+
 Not on screen for real yet: headphone cue, FX,
  playlists, search, SD card, CRT mode. They are drawn unlit.
