@@ -40,8 +40,9 @@ squashed.)
   part that flickers. `tools/mockup` writes a flicker map that flags it.
 - **CRT mode (setting):** a second set of tile/font graphics with a vertical
   [1 2 1] flicker filter applied around 1-line features only. Static data,
-  swapped at runtime; the mockup's CRT variant needs 208 colours. Default off
-  (emulators and upscalers weave the fields and show the crisp version).
+  swapped at runtime; the mockup's CRT variant needs 208 colours. **Decided:
+  ship both.** Default crisp (emulators and upscalers weave the fields);
+  CRT mode is a setting for tube TVs.
 - VRAM: a 704x480 8 bpp bitmap won't fit VDP2's 512 KB alongside anything
   else, so the chassis must be 8x8 cells (the plan anyway).
 - VDP1 in double interlace draws alternate fields: the command list renders
