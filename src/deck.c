@@ -37,6 +37,8 @@ static void deck_service(deck_t *d);
 static void stream_service(deck_t *const decks[], uint32_t count);
 static void deck_stream(deck_t *d, uint32_t blocks);
 static void cd_job_cancel(void);
+static void launch(deck_t *d);
+static void file_remove(const cd_file_t *f);
 
 static volatile uint8_t cd_lock;           /* main program is using the CD block */
 static void ima_table_init(void);
@@ -122,6 +124,12 @@ static void slots_off(deck_t *d)
         scsp_slot_kyonex_execute();
 }
 
+static void rate_to_bank(const deck_t *d)
+{
+        scsp_slot_word_set(d->slot[d->bank][0], SCSP_SLOT_WORD_OCT_FNS, d->rate_word);
+        scsp_slot_word_set(d->slot[d->bank][1], SCSP_SLOT_WORD_OCT_FNS, d->rate_word);
+}
+
 /* Apply pitch + bend to the hardware and the position clock. */
 static void set_rate(deck_t *d)
 {
@@ -131,16 +139,15 @@ static void set_rate(deck_t *d)
         }
         d->rate_word = pw;
         d->pos_inc = frames_per_vblank(pw);
-        for (uint32_t b = 0; b < 2; b++) {
-                scsp_slot_word_set(d->slot[b][0], SCSP_SLOT_WORD_OCT_FNS, pw);
-                scsp_slot_word_set(d->slot[b][1], SCSP_SLOT_WORD_OCT_FNS, pw);
-        }
+        /* Between a track change and its start, the old track is still heard:
+         * leave its speed alone. deck_start() sets up the new bank. */
+        if (!d->swapping) rate_to_bank(d);
 }
 /* ------------------------------------------------------------------ decoder */
 
 static inline const uint8_t *cart_block(const deck_t *d, uint32_t block)
 {
-        return d->cart + (block % DECK_CART_BLOCKS) * BLOCK_BYTES;
+        return d->cart + ((block + d->origin) % DECK_CART_BLOCKS) * BLOCK_BYTES;
 }
 
 /* ------------------------------------------------------------------ DMA
@@ -368,13 +375,23 @@ void deck_init(deck_t *d, uint8_t first_slot, uint32_t ram_offset, uint8_t *cart
         set_rate(d);
         apply_level(d);
 }
-/* Background CD reads: one at a time, for one deck. Every VBlank,
- * stream_service() starts one or collects the sectors that arrived, so the
- * decks stay fed whatever the main program is busy with. CD commands cost
- * ~20 us each; the data itself moves by DMA. Code that uses the CD block
- * from the main program holds cd_lock. */
+/* Background CD reads, one at a time. Every VBlank, stream_service() starts
+ * one or collects the sectors that arrived, so the decks stay fed whatever the
+ * main program is busy with. CD commands cost ~20 us each; the data itself
+ * moves by DMA. Code that uses the CD block from the main program holds
+ * cd_lock. A job that is cancelled or times out is simply picked again later:
+ * progress is kept by whoever wanted the data. */
+enum job_kind {
+        JOB_STREAM,                        /* more of the track a deck is playing */
+        JOB_NEXT,                          /* start of the track being loaded */
+        JOB_FILE                           /* a whole file to memory */
+};
+
 static struct {
-        deck_t *deck;                      /* NULL = idle */
+        bool busy;
+        enum job_kind kind;
+        deck_t *deck;                      /* JOB_STREAM, JOB_NEXT */
+        cd_file_t *file;                   /* JOB_FILE */
         uint32_t block;                    /* next block to receive */
         uint32_t left;                     /* blocks still to come */
         uint32_t copying;                  /* blocks the DMAC is copying now */
@@ -385,54 +402,67 @@ static struct {
 
 deck_cd_stats_t deck_cd_stats;
 
+#define FILES_MAX 4
+static cd_file_t *cd_files[FILES_MAX];     /* waiting, oldest first; NULL = end */
+
 static uint32_t stream_span(const deck_t *d, uint32_t max)
 {
         const uint32_t fb = d->fill_block;
         const uint32_t limit = d->decode_block + DECK_CART_BLOCKS - 1; /* keep the block in use */
-        if (d->track == NULL || fb >= d->blocks || fb >= limit) {
-                return 0;
+        if (d->track == NULL || d->next.track != NULL || fb >= d->blocks || fb >= limit) {
+                return 0;                  /* (a deck being loaded needs no more of the old track) */
         }
         uint32_t n = max;
         if (n > d->blocks - fb) n = d->blocks - fb;
         if (n > limit - fb) n = limit - fb;
-        if (n > DECK_CART_BLOCKS - (fb % DECK_CART_BLOCKS)) n = DECK_CART_BLOCKS - (fb % DECK_CART_BLOCKS);
         return n;
 }
 
-static uint8_t *cart_slot(const deck_t *d, uint32_t block)
+static uint8_t *cart_slot(const deck_t *d, uint32_t block, uint32_t origin)
 {
-        return d->cart + (block % DECK_CART_BLOCKS) * BLOCK_BYTES;
+        return d->cart + ((block + origin) % DECK_CART_BLOCKS) * BLOCK_BYTES;
 }
 
+/* Blocks from this one to the end of the cart ring's memory */
+static uint32_t ring_run(uint32_t block, uint32_t origin)
+{
+        return DECK_CART_BLOCKS - (block + origin) % DECK_CART_BLOCKS;
+}
 /* Blocking read, used to prime a seek (with cd_lock held). Cancels any
  * background read, since it resets the CD block's buffer; that deck's read
  * is simply redone later. */
 static void deck_stream(deck_t *d, uint32_t blocks)
 {
         cd_job_cancel();
-        const uint32_t n = stream_span(d, blocks);
-        if (n == 0) {
-                return;
+        uint32_t n = stream_span(d, blocks);
+        while (n > 0) {
+                const uint32_t run = ring_run(d->fill_block, d->origin);
+                const uint32_t k = (n < run) ? n : run;
+                d->stats.cd_reads++;
+                if (cd_block_sectors_read(d->fad + d->fill_block, cart_slot(d, d->fill_block, d->origin),
+                    k * BLOCK_BYTES) != 0) {
+                        d->stats.cd_errors++;
+                        return;
+                }
+                d->fill_block = d->fill_block + k;
+                n -= k;
         }
-        d->stats.cd_reads++;
-        if (cd_block_sectors_read(d->fad + d->fill_block, cart_slot(d, d->fill_block), n * BLOCK_BYTES) != 0) {
-                d->stats.cd_errors++;
-                return;
-        }
-        d->fill_block = d->fill_block + n;
 }
 
-static void cd_job_start(deck_t *d, uint32_t n)
+static void cd_job_start(enum job_kind kind, deck_t *d, cd_file_t *f, uint32_t fad, uint32_t block, uint32_t n)
 {
-        d->stats.cd_reads++;
         if (cd_block_cmd_selector_reset(0, 0) != 0 ||
             cd_block_cmd_cd_dev_connection_set(0) != 0 ||
-            cd_block_cmd_disk_play(0, d->fad + d->fill_block, n) != 0) {
-                d->stats.cd_errors++;
+            cd_block_cmd_disk_play(0, fad + block, n) != 0) {
+                deck_cd_stats.errors++;
                 return;
         }
+        if (kind == JOB_STREAM) d->stats.cd_reads++;
+        cd_job.busy = true;
+        cd_job.kind = kind;
         cd_job.deck = d;
-        cd_job.block = d->fill_block;
+        cd_job.file = f;
+        cd_job.block = block;
         cd_job.left = n;
         cd_job.size = n;
         cd_job.t_start = deck_vblanks;
@@ -440,7 +470,6 @@ static void cd_job_start(deck_t *d, uint32_t n)
         cd_job.heard_at = deck_vblanks;
         cd_job.copying = 0;
 }
-
 #define CD_HIRQ       (*(volatile uint16_t *)0x25890008UL)
 #define CD_HIRQ_DRDY  0x0002
 #define CD_DATA32     0x25818000UL         /* CD block data port, 32-bit */
@@ -451,6 +480,15 @@ static bool cd_copy_running(void)
         /* SH7604 CHCR0: bit 0 DE (enabled), bit 1 TE (transfer ended) */
         const uint32_t chcr = *(volatile uint32_t *)0xFFFFFF8CUL;
         return (chcr & 3) == 1;
+}
+
+static void file_remove(const cd_file_t *f)
+{
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < FILES_MAX; i++) {
+                if (cd_files[i] != NULL && cd_files[i] != f) cd_files[k++] = cd_files[i];
+        }
+        while (k < FILES_MAX) cd_files[k++] = NULL;
 }
 
 /* Collect a finished sector copy, if any. Returns false while it runs. */
@@ -466,7 +504,17 @@ static bool cd_copy_finish(void)
         cd_job.block += cd_job.copying;
         cd_job.left -= cd_job.copying;
         cd_job.copying = 0;
-        cd_job.deck->fill_block = cd_job.block;
+        switch (cd_job.kind) {
+        case JOB_STREAM: cd_job.deck->fill_block = cd_job.block; break;
+        case JOB_NEXT:   cd_job.deck->next.got = cd_job.block; break;
+        case JOB_FILE:
+                cd_job.file->got = cd_job.block;
+                if (cd_job.block >= cd_job.file->blocks) {
+                        cd_job.file->done = true;
+                        file_remove(cd_job.file);
+                }
+                break;
+        }
         if (cd_job.left == 0) {
                 deck_cd_stats.jobs++;
                 deck_cd_stats.blocks += cd_job.size;
@@ -478,21 +526,19 @@ static bool cd_copy_finish(void)
 
 static void cd_job_cancel(void)
 {
-        if (cd_job.deck != NULL) {
+        if (cd_job.busy) {
                 while (!cd_copy_finish()) { }
-                cd_job.deck = NULL;
+                cd_job.busy = false;
         }
 }
 
 static void cd_job_poll(void)
 {
-        deck_t * const d = cd_job.deck;
-
         if (!cd_copy_finish()) {
                 return;
         }
         if (cd_job.left == 0) {
-                cd_job.deck = NULL;
+                cd_job.busy = false;
                 return;
         }
         /* Nothing arrived last time: ask again next VBlank, not every pass */
@@ -507,8 +553,8 @@ static void cd_job_poll(void)
                 /* The drive can drop a play command (disc busy, read error):
                  * give up on a silent one and let the next VBlank retry. */
                 if (deck_vblanks - cd_job.heard_at > CD_TIMEOUT_VBLANKS) {
-                        d->stats.cd_errors++;
-                        cd_job.deck = NULL;
+                        deck_cd_stats.errors++;
+                        cd_job.busy = false;
                 }
                 return;
         }
@@ -517,17 +563,27 @@ static void cd_job_poll(void)
         if (ready > cd_job.left) ready = cd_job.left;
         if (ready > CD_COPY_SECTORS) ready = CD_COPY_SECTORS;
 
+        uint8_t *dst;
+        if (cd_job.kind == JOB_FILE) {
+                dst = cd_job.file->dst + cd_job.block * BLOCK_BYTES;
+        } else {
+                const uint32_t origin = cd_job.kind == JOB_NEXT ? cd_job.deck->next.origin : cd_job.deck->origin;
+                const uint32_t run = ring_run(cd_job.block, origin);
+                if (ready > run) ready = run;
+                dst = cart_slot(cd_job.deck, cd_job.block, origin);
+        }
+
         CD_HIRQ = (uint16_t)~CD_HIRQ_DRDY;
         if (cd_block_cmd_sector_data_get_delete(0, 0, ready) != 0) {
-                d->stats.cd_errors++;
-                cd_job.deck = NULL;
+                deck_cd_stats.errors++;
+                cd_job.busy = false;
                 return;
         }
         for (uint32_t i = 0; (CD_HIRQ & CD_HIRQ_DRDY) == 0; i++) {
                 if (i > 100000) {
-                        d->stats.cd_errors++;
+                        deck_cd_stats.errors++;
                         cd_block_cmd_data_transfer_end();
-                        cd_job.deck = NULL;
+                        cd_job.busy = false;
                         return;
                 }
         }
@@ -538,7 +594,7 @@ static void cd_job_poll(void)
                 .src_mode = CPU_DMAC_SOURCE_FIXED,
                 .src      = CD_DATA32,
                 .dst_mode = CPU_DMAC_DESTINATION_INCREMENT,
-                .dst      = (uint32_t)cart_slot(d, cd_job.block),
+                .dst      = (uint32_t)dst,
                 .len      = ready * BLOCK_BYTES,
                 .stride   = CPU_DMAC_STRIDE_4_BYTES,
                 .bus_mode = CPU_DMAC_BUS_MODE_CYCLE_STEAL
@@ -552,7 +608,6 @@ static void cd_job_poll(void)
 }
 
 volatile uint32_t deck_vblanks;
-static volatile uint16_t tick_frt;         /* timer value at the last VBlank */
 
 /* VBlank-IN. The SCSP reports the play position of one slot at a time (MSLC
  * selects, CA reads), and CA only follows a new MSLC after the next sample.
@@ -567,12 +622,11 @@ void decks_service(deck_t *const decks[], uint32_t count)
         deck_t * const d = decks[monitored];
 
         deck_vblanks++;
-        tick_frt = t0;
         for (uint32_t i = 0; i < count; i++) {
-                if (decks[i]->playing) {
-                        /* the first VBlank after a start covers only part of a period */
-                        const uint32_t f = decks[i]->pos_frac + decks[i]->pos_inc - decks[i]->pos_skip;
-                        decks[i]->pos_skip = 0;
+                if (decks[i]->launch_set && (int32_t)(deck_vblanks - decks[i]->launch_at) >= 0) {
+                        launch(decks[i]);
+                } else if (decks[i]->playing) {
+                        const uint32_t f = decks[i]->pos_frac + decks[i]->pos_inc;
                         decks[i]->pos_frac = f & 0xFFFF;
                         decks[i]->pos += f >> 16;
                 }
@@ -610,12 +664,10 @@ static void deck_service(deck_t *d)
 }
 /* ------------------------------------------------------------------ transport
  * Each deck has two banks of slots and rings. A start or a jump decodes into
- * the idle bank while the other one plays on, then swaps them with a single
- * key-on: no gap, and the moment can be chosen to the sample. */
+ * the idle bank while the other one plays on; the VBlank handler then swaps
+ * them with a single key-on at the chosen VBlank. No gap, and no waiting. */
 
-#define VBLANK_TICKS  3732                 /* FRT ticks per VBlank, 223.7 kHz / 59.94 */
-#define LAUNCH_TICKS  2400                 /* key-on this long after a VBlank: its handler is done by then */
-#define LAUNCH_LEAD   7                    /* VBlanks needed to decode and copy three segments */
+#define LAUNCH_LEAD   6                    /* VBlanks to allow for decoding and copying three segments */
 
 static void silence(deck_t *d)
 {
@@ -628,8 +680,10 @@ static void silence(deck_t *d)
 static bool in_cart(const deck_t *d, uint32_t frame)
 {
         const uint32_t block = frame / FRAMES_PER_BLOCK;
-        const uint32_t end = d->fill_block + (cd_job.deck == d ? cd_job.left : 0); /* a running read will overwrite up to here */
-        const uint32_t oldest = (end >= DECK_CART_BLOCKS) ? end - DECK_CART_BLOCKS + 1 : 0;
+        const bool reading = cd_job.busy && cd_job.kind == JOB_STREAM && cd_job.deck == d;
+        const uint32_t end = d->fill_block + (reading ? cd_job.left : 0); /* a running read will overwrite up to here */
+        uint32_t oldest = (end >= DECK_CART_BLOCKS) ? end - DECK_CART_BLOCKS + 1 : 0;
+        if (oldest < d->floor_block) oldest = d->floor_block;
         uint32_t need = block + DECK_START_BLOCKS;
         if (need > d->blocks) need = d->blocks;
         return block >= oldest && need <= d->fill_block;
@@ -639,7 +693,7 @@ static bool in_cart(const deck_t *d, uint32_t frame)
 static void fetch(deck_t *d, uint32_t frame)
 {
         cd_job_cancel();                   /* before fill_block moves: finishing sets it */
-        d->fill_block = d->decode_block = frame / FRAMES_PER_BLOCK;
+        d->fill_block = d->decode_block = d->floor_block = frame / FRAMES_PER_BLOCK;
         deck_stream(d, DECK_FETCH_BLOCKS);
 }
 
@@ -679,6 +733,7 @@ void deck_start(deck_t *d, uint32_t frame, const deck_t *ref)
         if (frame >= d->frames) frame = d->frames ? d->frames - 1 : 0;
         if (ref != NULL && (!ref->playing || !has_grid(ref) || !has_grid(d))) ref = NULL;
 
+        while (d->launch_set) { }          /* one at a time */
         cd_lock++;
         d->feeding = false;                /* the old bank has over 180 ms left */
 
@@ -690,8 +745,8 @@ void deck_start(deck_t *d, uint32_t frame, const deck_t *ref)
                         const uint8_t mask = cpu_intc_mask_get();
                         cpu_intc_mask_set(15);
                         at = deck_vblanks + LAUNCH_LEAD;
-                        const uint64_t ref_pos = ((uint64_t)ref->pos << 16) + ref->pos_frac - ref->pos_skip +
-                            (uint64_t)ref->pos_inc * (LAUNCH_LEAD * VBLANK_TICKS + LAUNCH_TICKS) / VBLANK_TICKS;
+                        const uint64_t ref_pos = ((uint64_t)ref->pos << 16) + ref->pos_frac +
+                            (uint64_t)ref->pos_inc * LAUNCH_LEAD;
                         cpu_intc_mask_set(mask);
                         int32_t to = (int32_t)frame + beat_offset(d, frame, ref, (int64_t)(ref_pos >> 16));
                         if (to < 0) to += (int32_t)(((uint64_t)(60 * 44100) << 16) / d->track->bpm_16_16);
@@ -710,33 +765,45 @@ void deck_start(deck_t *d, uint32_t frame, const deck_t *ref)
                 fill_segment(d, s);
         }
         dma_drain();                       /* the first segments must be in place */
+        d->swapping = false;
+        rate_to_bank(d);
+        apply_level(d);
         cd_lock--;
 
-        if (ref != NULL) {
-                while ((int32_t)(deck_vblanks - at) < 0) { }
-                while (deck_vblanks == at && (uint16_t)(cpu_frt_count_get() - tick_frt) < LAUNCH_TICKS) { }
-        }
         const uint8_t mask = cpu_intc_mask_get();
         cpu_intc_mask_set(15);
+        d->launch_at = (ref != NULL && (int32_t)(at - deck_vblanks) > 0) ? at : deck_vblanks + 1;
+        d->launch_frame = f;
+        d->launch_set = true;
+        cpu_intc_mask_set(mask);
+}
+
+/* VBlank handler, first thing: make a prepared bank the one that plays. */
+static void launch(deck_t *d)
+{
         scsp_slot_kyonb_set(d->slot[d->bank ^ 1][0], false);
         scsp_slot_kyonb_set(d->slot[d->bank ^ 1][1], false);
         scsp_slot_kyonb_set(d->slot[d->bank][0], true);
         scsp_slot_kyonb_set(d->slot[d->bank][1], true);
         scsp_slot_kyonex_execute();
-        const uint32_t since = (uint16_t)(cpu_frt_count_get() - tick_frt) % VBLANK_TICKS;
-        d->pos = f;
+        d->pos = d->launch_frame;
         d->pos_frac = 0;
-        d->pos_skip = (uint32_t)((uint64_t)d->pos_inc * since / VBLANK_TICKS);
         d->write_seg = DECK_SEGS - 1;
         d->play_seg = 0;
         d->start_vblank = deck_vblanks;
         d->playing = true;
         d->feeding = true;
-        cpu_intc_mask_set(mask);
+        d->launch_set = false;
 }
 
+/* Main program: let a start in progress happen before changing anything. */
+static void settle(const deck_t *d)
+{
+        while (d->launch_set) { }
+}
 void deck_play(deck_t *d)
 {
+        settle(d);
         if (!d->playing) {
                 deck_start(d, deck_position(d), NULL);
         }
@@ -744,6 +811,7 @@ void deck_play(deck_t *d)
 
 void deck_seek(deck_t *d, uint32_t frame)
 {
+        settle(d);
         if (d->playing) {
                 deck_start(d, frame, NULL);
                 return;
@@ -756,12 +824,13 @@ void deck_seek(deck_t *d, uint32_t frame)
         if (!in_cart(d, frame)) fetch(d, frame);
         decoder_at(d, frame);
         d->pos = frame;
-        d->pos_frac = d->pos_skip = 0;
+        d->pos_frac = 0;
         cd_lock--;
 }
 
 void deck_pause(deck_t *d)
 {
+        settle(d);
         if (d->playing) {
                 const uint32_t pos = deck_position(d);
                 silence(d);
@@ -769,23 +838,83 @@ void deck_pause(deck_t *d)
         }
 }
 
-void deck_load(deck_t *d, const trackdb_record_t *track, uint32_t fad)
+/* ------------------------------------------------------------------ loading
+ * The new track's first blocks go into the part of the cart ring the old one
+ * has already played, so the old one can go on meanwhile. "origin" says where
+ * in the ring a track's block 0 lives. */
+
+void deck_load_begin(deck_t *d, const trackdb_record_t *track, uint32_t fad)
 {
         cd_lock++;
-        cd_job_cancel();
-        silence(d);
-        d->track = track;
-        d->fad = fad;
-        d->blocks = track->blocks;
-        d->frames = track->frames;
-        d->fill_block = d->decode_block = 0;
-        d->bend_x100 = 0;
-        set_rate(d);
-        apply_level(d);
-        deck_seek(d, 0);
+        /* Top-ups can wait; don't make the user wait for one to finish */
+        if (cd_job.busy && (cd_job.kind != JOB_STREAM || cd_job.deck == d ||
+            cd_job.deck->fill_block - cd_job.deck->decode_block > DECK_URGENT_BLOCKS)) {
+                cd_job_cancel();
+        }
+        const uint32_t keep = d->decode_block > 16 ? d->decode_block - 16 : 0; /* what is in sound RAM, and some */
+        if (d->floor_block < keep) d->floor_block = keep;
+        /* with a full ring, the space behind is also the far end ahead */
+        if (d->fill_block > keep + DECK_CART_BLOCKS - DECK_FETCH_BLOCKS) {
+                d->fill_block = keep + DECK_CART_BLOCKS - DECK_FETCH_BLOCKS;
+        }
+        d->next.fad = fad;
+        d->next.got = 0;
+        d->next.need = track->blocks < DECK_FETCH_BLOCKS ? track->blocks : DECK_FETCH_BLOCKS;
+        d->next.origin = (keep + d->origin + 2 * DECK_CART_BLOCKS - DECK_FETCH_BLOCKS) % DECK_CART_BLOCKS;
+        d->next.track = track;
         cd_lock--;
 }
 
+bool deck_load_ready(const deck_t *d)
+{
+        return d->next.track != NULL && d->next.got >= d->next.need;
+}
+
+void deck_load_commit(deck_t *d)
+{
+        settle(d);
+        cd_lock++;
+        if (cd_job.busy && cd_job.deck == d) cd_job_cancel();
+        d->feeding = false;                /* the old track's last 180 ms are in sound RAM */
+        d->swapping = true;
+        d->track = d->next.track;
+        d->fad = d->next.fad;
+        d->origin = d->next.origin;
+        d->blocks = d->track->blocks;
+        d->frames = d->track->frames;
+        d->fill_block = d->next.got;
+        d->decode_block = d->floor_block = 0;
+        d->next.track = NULL;
+        d->bend_x100 = 0;
+        set_rate(d);
+        cd_lock--;
+}
+
+void cd_file_request(cd_file_t *f, uint32_t fad, void *dst, uint32_t bytes)
+{
+        cd_lock++;
+        cd_file_cancel(f);
+        f->fad = fad;
+        f->dst = dst;
+        f->blocks = (bytes + BLOCK_BYTES - 1) / BLOCK_BYTES;
+        f->got = 0;
+        f->done = false;
+        for (uint32_t i = 0; i < FILES_MAX; i++) {
+                if (cd_files[i] == NULL) {
+                        cd_files[i] = f;
+                        break;
+                }
+        }
+        cd_lock--;
+}
+
+void cd_file_cancel(cd_file_t *f)
+{
+        cd_lock++;
+        if (cd_job.busy && cd_job.kind == JOB_FILE && cd_job.file == f) cd_job_cancel();
+        file_remove(f);
+        cd_lock--;
+}
 void deck_pitch_set(deck_t *d, int16_t pitch_x100)
 {
         d->pitch_x100 = pitch_x100;
@@ -808,9 +937,9 @@ static void apply_level(deck_t *d)
                 if (tl < 0) tl = 0;
                 if (tl > DECK_TL_OFF) tl = DECK_TL_OFF;
         }
-        for (uint32_t b = 0; b < 2; b++) {
-                scsp_slot_word_set(d->slot[b][0], SCSP_SLOT_WORD_TL, (uint16_t)tl);
-                scsp_slot_word_set(d->slot[b][1], SCSP_SLOT_WORD_TL, (uint16_t)tl);
+        if (!d->swapping) {                /* see set_rate() */
+                scsp_slot_word_set(d->slot[d->bank][0], SCSP_SLOT_WORD_TL, (uint16_t)tl);
+                scsp_slot_word_set(d->slot[d->bank][1], SCSP_SLOT_WORD_TL, (uint16_t)tl);
         }
 }
 
@@ -850,15 +979,12 @@ bool deck_can_align(const deck_t *d, const deck_t *master)
 
 int32_t deck_beat_error(const deck_t *d, const deck_t *master)
 {
-        if (!d->playing || !master->playing || !deck_can_align(d, master)) {
+        if (!d->playing || !master->playing || d->launch_set || master->launch_set || !deck_can_align(d, master)) {
                 return 0;
         }
         const uint8_t mask = cpu_intc_mask_get();
         cpu_intc_mask_set(15);
-        /* positions advance together in the VBlank handler; a start just made
-         * is ahead by the part of a period still to be skipped */
-        const int64_t pd = (int64_t)d->pos - (d->pos_skip >> 16);
-        const int64_t pm = (int64_t)master->pos - (master->pos_skip >> 16);
+        const int64_t pd = d->pos, pm = master->pos;       /* both as of the last VBlank */
         cpu_intc_mask_set(mask);
         return beat_offset(d, pd, master, pm);
 }
@@ -879,9 +1005,9 @@ static void stream_service(deck_t *const decks[], uint32_t count)
         if (cd_lock != 0) {
                 return;
         }
-        if (cd_job.deck != NULL) {
+        if (cd_job.busy) {
                 cd_job_poll();
-                if (cd_job.deck != NULL) {
+                if (cd_job.busy) {
                         return;
                 }
         }
@@ -895,13 +1021,34 @@ static void stream_service(deck_t *const decks[], uint32_t count)
                         pick = decks[i];
                 }
         }
+        /* In order: a playing deck about to run dry, a track being loaded, any
+         * deck that is low, files (waveforms, covers), topping up. */
+        if (pick == NULL || !pick->playing || least >= DECK_URGENT_BLOCKS) {
+                for (uint32_t i = 0; i < count; i++) {
+                        deck_t * const d = decks[i];
+                        if (d->next.track != NULL) {
+                                /* Once it is all in, start nothing: the deck switches over
+                                 * next frame and will want the drive to itself. */
+                                if (d->next.got < d->next.need) {
+                                        cd_job_start(JOB_NEXT, d, NULL, d->next.fad, d->next.got, d->next.need - d->next.got);
+                                }
+                                return;
+                        }
+                }
+                /* a file may go first if the decks can easily wait for it */
+                if (cd_files[0] != NULL && (pick == NULL || least >= DECK_URGENT_BLOCKS + (cd_files[0]->blocks - cd_files[0]->got) / 2)) {
+                        cd_file_t * const f = cd_files[0];
+                        cd_job_start(JOB_FILE, NULL, f, f->fad, f->got, f->blocks - f->got);
+                        return;
+                }
+        }
         if (pick != NULL) {
                 /* While any deck is low, take turns quickly; long reads (fewer
                  * seeks) are for topping up. */
-                cd_job_start(pick, stream_span(pick, least < DECK_LOW_BLOCKS ? DECK_PRIME_BLOCKS : DECK_READ_BLOCKS));
+                cd_job_start(JOB_STREAM, pick, NULL, pick->fad, pick->fill_block,
+                    stream_span(pick, least < DECK_LOW_BLOCKS ? DECK_PRIME_BLOCKS : DECK_READ_BLOCKS));
         }
 }
-
 uint32_t deck_position(const deck_t *d)
 {
         const uint32_t pos = d->pos;

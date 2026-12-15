@@ -19,6 +19,7 @@ cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md
 | `tools/build-and-run.ps1` | Builds in WSL and launches the result (CLion's Run button) |
 | `tools/run-mednafen.sh` | Launches a disc image in Mednafen with the 4 MB cart |
 | `tools/check_grids.py` | Compares the beatgrids with the kicks in the music |
+| `tools/verify_loading.py` | Checks a recording of the loading self-test for gaps and damage |
 | `tools/verify_playback.py` | Checks a Mednafen recording of the self-test build against the track |
 | `tools/mockup/` | UI drawing code: mockup renderer, and `build_ui.py`, which generates the Saturn's panels, palette and fonts at build time |
 | `tracks/overrides.json` | Metadata/cover corrections applied on top of MP3 tags |
@@ -78,6 +79,11 @@ How `src/deck.c` plays a track: CD → (background reads, SH-2 DMA) → 2 MB car
 ring per deck → (ADPCM decode on the SH-2) → work RAM → (SCU DMA) → ring
 buffers in sound RAM → SCSP slots, which do pitch and level. Each deck has two
 sets of buffers and slots: a jump is prepared in the idle set, then swapped in.
+
+Loading is in the background too. The new track's first two seconds are read
+into cart space the old one has already played, so the old one plays on until
+the deck can switch over without a gap; cover and waveform follow. One queue
+shares the drive: decks about to run dry, then loads, small files, top-ups.
 All of it runs from the VBlank interrupt, so slow UI code can't starve it.
 
 ### Automated playback checks
@@ -85,7 +91,8 @@ All of it runs from the VBlank interrupt, so slow UI code can't starve it.
 Self-test builds play a fixed script; record them in Mednafen and compare with
 a reference decode. 1 = one deck (pitch, seek, pause), 2 = two decks
 (crossfader, mix, beat sync: how many ms the beats are apart). 4 = loading tracks
-on B while A plays, timings in the status bar. 3 presses buttons on a schedule; check its end state
+on B while both play (check it with `tools/verify_loading.py`), timings in the
+status bar. 3 presses buttons on a schedule; check its end state
 by eye (see `pad_script()` in `src/main.c`).
 
 ```bash

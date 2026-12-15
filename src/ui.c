@@ -353,7 +353,7 @@ static void wave_strip(uint8_t deck, int32_t strip)
                                 bg = W_LOOPBG;
                         }
                 }
-                if (u->fpb_x256 != 0 && c >= 0 && (uint32_t)c < u->ncols) {
+                if (u->fpb_x256 != 0 && c >= 0 && (uint32_t)f0 < t->frames) {
                         /* does a beat fall inside this column? */
                         const int32_t rel = f0 - t->grid_frame;
                         const int64_t fpb = u->fpb_x256;
@@ -416,7 +416,8 @@ static void wave_update(uint8_t deck, uint32_t pos)
                 u->strip_lo = lo;
                 u->strip_hi = lo - 1;
         }
-        while (u->strip_hi < hi) wave_strip(deck, ++u->strip_hi);
+        /* A new waveform fills in over a few frames rather than holding one up */
+        for (uint32_t n = 0; u->strip_hi < hi && n < 10; n++) wave_strip(deck, ++u->strip_hi);
         if (u->strip_hi < hi + 8) wave_strip(deck, ++u->strip_hi);
         if (u->strip_hi - u->strip_lo >= WAVE_COLS) u->strip_lo = u->strip_hi - WAVE_COLS + 1;
 
@@ -438,7 +439,7 @@ static void overview_draw(uint8_t deck, int32_t from, int32_t to)
         s_begin(to - from, 20, C_WBG);
         for (int32_t px = from; px < to; px++) {
                 const uint32_t b = (uint32_t)px * u->nover / WAVE_W;
-                const uint32_t lv = u->overview[2 * b], lo = u->overview[2 * b + 1];
+                const uint32_t lv = u->nover ? u->overview[2 * b] : 0, lo = u->nover ? u->overview[2 * b + 1] : 0;
                 int32_t h = (int32_t)((lv * 9 + 127) / 255);
                 const bool bright = lo * 20 < lv * 11;
                 if (h < 1) h = 1;
@@ -463,25 +464,37 @@ static void overview_draw(uint8_t deck, int32_t from, int32_t to)
         s_show(deck_x[deck] + 5 + from, UI_DECK_Y + 174);
 }
 
-void ui_deck_loaded(uint8_t deck, const uint8_t *wfm, const uint8_t *cover)
+void ui_deck_loaded(uint8_t deck)
 {
-        (void)cover;
         deck_ui_t *u = &dui[deck];
-        const int32_t x = deck_x[deck], y = UI_DECK_Y;
+        const int8_t vu = u->vu;
 
         memset(u, 0, sizeof(*u));
+        u->vu = vu;                             /* what is lit stays known */
         u->strip_lo = 1;                        /* empty ring */
         u->fader = -1;
         u->playing = u->synced = u->master = u->focused = -1;
         u->play_px = -10;
-        /* WFM: 'SDJW', u16 version, u16 frames/col, u32 columns, u16 overview bins */
-        if (wfm != NULL) {
-                u->ncols = *(const uint32_t *)(wfm + 8);
-                u->nover = *(const uint16_t *)(wfm + 12);
-                u->overview = wfm + 16;
-                u->cols = u->overview + 2 * u->nover;
-        }
+        s_begin(64, 56, C_CH0);
+        s_show(deck_x[deck] + 5, UI_DECK_Y + 5);
+}
 
+void ui_deck_waveform(uint8_t deck, const uint8_t *wfm)
+{
+        deck_ui_t *u = &dui[deck];
+
+        /* WFM: 'SDJW', u16 version, u16 frames/col, u32 columns, u16 overview bins */
+        u->nover = *(const uint16_t *)(wfm + 12);
+        u->overview = wfm + 16;
+        u->cols = u->overview + 2 * u->nover;
+        u->ncols = *(const uint32_t *)(wfm + 8);
+        u->strip_lo = 1;                        /* draw it all again */
+        u->strip_hi = 0;
+        u->play_px = -10;
+}
+
+void ui_deck_cover(uint8_t deck, const uint8_t *cover)
+{
         if (cover != NULL) {
                 const uint16_t *pal = (const uint16_t *)cover;
                 for (uint32_t i = 0; i < 128; i++) CRAM[256 * (deck + 1) + 128 + i] = pal[i];
@@ -491,9 +504,8 @@ void ui_deck_loaded(uint8_t deck, const uint8_t *wfm, const uint8_t *cover)
                 s_begin(64, 56, C_CH0);
                 s_text(&CAPS, 15, 25, "NO ART", C_TDIM);
         }
-        s_show(x + 5, y + 5);
+        s_show(deck_x[deck] + 5, UI_DECK_Y + 5);
 }
-
 static void deck_text(uint8_t deck, const trackdb_record_t *t)
 {
         deck_ui_t *u = &dui[deck];
@@ -559,7 +571,7 @@ static uint32_t deck_draw(const ui_state_t *s, uint8_t i, uint32_t tick)
         const int32_t x = deck_x[i], y = UI_DECK_Y;
         char t[16];
 
-        if (d->track == NULL || u->cols == NULL) return 0;
+        if (d->track == NULL) return 0;
         if (u->track != d->track) deck_text(i, d->track);
 
         const uint32_t pos = deck_position(d);

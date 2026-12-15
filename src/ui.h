@@ -63,8 +63,11 @@ void ui_video_init(void);
 bool ui_init(const void *ui_bin);
 /* Message in the status bar. */
 void ui_notice(const char *s);
-/* A track was loaded: its waveform file (stays in use) and cover, or NULL. */
-void ui_deck_loaded(uint8_t deck, const uint8_t *wfm, const uint8_t *cover);
+/* The deck has a new track. Its waveform and cover follow when they are read;
+ * the waveform file stays in use, the cover is copied (NULL = there is none). */
+void ui_deck_loaded(uint8_t deck);
+void ui_deck_waveform(uint8_t deck, const uint8_t *wfm);
+void ui_deck_cover(uint8_t deck, const uint8_t *cover);
 /* Once per frame: draw whatever changed. The caller does vdp2_sync(). */
 void ui_update(const ui_state_t *s);
 

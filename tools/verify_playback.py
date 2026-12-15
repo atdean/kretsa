@@ -439,6 +439,8 @@ def main():
         if sec == 33:     # after the seek: one beat resembles the next, so search wide
             pos = fine_align(RL, BL, ref0, rs, pos * REF_RATE, ratio, search=40000)[1] / REF_RATE
             print(f'  (the seek to 2:00 took {3 - (pos - 120):.2f} s)')
+        elif sec == 45:   # after the resume, likewise
+            pos = fine_align(RL, BL, ref0, rs, pos * REF_RATE, ratio, search=6000)[1] / REF_RATE
         elif sec == 38 and 33 in found:
             pos = found[33][1] + 5
         cl, pl = fine_align(RL, AL if k == 0 else BL, ref0, rs, pos * REF_RATE, ratio)

@@ -29,7 +29,7 @@
 #define THUMB_BYTES     0x18000U
 #define WFM_BUFFER(d)   ((uint8_t *)LWRAM(0x58000 + (d) * 0x50000))  /* 27 min each */
 #define WFM_BYTES       0x50000U
-#define COVER_BUFFER    ((uint8_t *)LWRAM(0xF8000))
+#define COVER_BUFFER(d) ((uint8_t *)LWRAM(0xF8000 + (d) * 0x1000))
 #define UI_BIN_BUFFER   THUMB_BUFFER                    /* before the thumbs load */
 
 #define XFADE_MAX 32
@@ -101,33 +101,6 @@ static const trackdb_record_t *track_at(const trackdb_header_t *h, uint32_t i)
 }
 
 /* Load a track onto a deck: audio first, then its waveform and cover. */
-/* How long each part of the last load took, in VBlanks (status bar of the
- * loading self-test). */
-static struct { uint32_t audio, wfm, cover, draw; } load_v;
-
-static bool load_track(uint8_t i, const trackdb_record_t *t)
-{
-        char name[16];
-        uint32_t v0 = vblanks;
-        snprintf(name, sizeof(name), "%.8s.ADP", t->base);
-        const cdfs_filelist_entry_t *adp = find_entry(name);
-        if (adp == NULL) {
-                return false;
-        }
-        deck_load(decks[i], t, adp->starting_fad);
-        load_v.audio = vblanks - v0; v0 = vblanks;
-
-        snprintf(name, sizeof(name), "%.8s.WFM", t->base);
-        const bool wfm = read_file(name, WFM_BUFFER(i), WFM_BYTES);
-        load_v.wfm = vblanks - v0; v0 = vblanks;
-        snprintf(name, sizeof(name), "%.8s.CVP", t->base);
-        const bool cover = read_file(name, COVER_BUFFER, UI_COVER_BYTES);
-        load_v.cover = vblanks - v0; v0 = vblanks;
-        ui_deck_loaded(i, wfm ? WFM_BUFFER(i) : NULL, cover ? COVER_BUFFER : NULL);
-        load_v.draw = vblanks - v0;
-        return true;
-}
-
 /* Channel faders and crossfader together set each deck's level. The
  * crossfader keeps each side at full level up to the centre, then fades. */
 static void levels_set(void)
@@ -163,6 +136,19 @@ static void __printflike(1, 2) notify(const char *fmt, ...)
         notice_until = vblanks + 180;
 }
 
+/* Start of the cue, loop or grid marker nearest to where the deck is. */
+static uint32_t __unused nearest_cue(const deck_t *d)
+{
+        const int32_t pos = (int32_t)deck_position(d);
+        int32_t best = d->track->grid_frame > 0 ? d->track->grid_frame : 0;
+
+        for (uint32_t i = 0; i < d->track->cue_count; i++) {
+                const int32_t at = (int32_t)d->track->cues[i].start_frame;
+                if (abs(at - pos) < abs(best - pos)) best = at;
+        }
+        return (uint32_t)best;
+}
+
 /* ------------------------------------------------------------------ sync
  * One deck can follow the other: ui.synced[i] means deck i follows. Its tempo
  * is matched, starts and jumps land on the beat, and deck_follow() holds it
@@ -172,6 +158,11 @@ static void __printflike(1, 2) notify(const char *fmt, ...)
 static const deck_t * __attribute__((unused)) beat_ref(uint8_t i)
 {
         return (ui.synced[0] || ui.synced[1]) ? decks[i ^ 1] : NULL;
+}
+
+static bool __unused loading(uint8_t i)
+{
+        return decks[i]->next.track != NULL;
 }
 
 static void sync_off(void)
@@ -209,13 +200,89 @@ static void sync_update(void)
                 if (!deck_match_tempo(d, m)) {
                         sync_off();
                         notify("Sync off: the tempos are more than 8 %c apart", '%');
-                } else {
+                } else if (!loading(i)) {
                         const int32_t e = deck_beat_error(d, m);
                         if (e > 2000 || e < -2000) deck_start(d, deck_position(d), m);  /* 45 ms: too far to steer */
                         else deck_follow(d, m);
                 }
         }
 }
+/* ------------------------------------------------------------------ loading
+ * In the background: the old track plays on until the new one's first seconds
+ * are in, then the deck switches over. Waveform and cover follow. */
+static struct {
+        cd_file_t wfm, cover;
+        bool waits_wfm, waits_cover;
+        uint32_t begun;
+        uint32_t audio_v, wfm_v, cover_v;  /* VBlanks each took, from the request */
+} loads[2];
+
+static const cdfs_filelist_entry_t *track_file(const trackdb_record_t *t, const char *ext, uint32_t max)
+{
+        char name[16];
+        snprintf(name, sizeof(name), "%.8s.%s", t->base, ext);
+        const cdfs_filelist_entry_t *e = find_entry(name);
+        return (e != NULL && e->size <= max) ? e : NULL;
+}
+
+static bool load_begin(uint8_t i, const trackdb_record_t *t)
+{
+        const cdfs_filelist_entry_t *adp = track_file(t, "ADP", UINT32_MAX);
+        if (adp == NULL) {
+                notify("That track's audio file is missing from the disc");
+                return false;
+        }
+        loads[i].begun = vblanks;
+        deck_load_begin(decks[i], t, adp->starting_fad);
+        return true;
+}
+
+/* Once per frame: take whatever has arrived. */
+static void load_update(void)
+{
+        for (uint8_t i = 0; i < 2; i++) {
+                deck_t * const d = decks[i];
+
+                if (deck_load_ready(d)) {
+                        const bool resume = d->playing || d->launch_set, linked = ui.synced[0] || ui.synced[1];
+
+                        cd_file_cancel(&loads[i].wfm);
+                        cd_file_cancel(&loads[i].cover);
+                        deck_load_commit(d);
+                        /* The new track joins the other deck's tempo, even if this
+                         * deck was leading: that one shouldn't change speed. */
+                        sync_off();
+                        if (linked) {
+                                ui.master = i ^ 1;
+                                ui.synced[i] = deck_match_tempo(d, decks[i ^ 1]);
+                                if (!ui.synced[i]) notify("Sync off: the tempos are more than 8 %c apart", '%');
+                        }
+                        if (resume) deck_start(d, 0, beat_ref(i));
+                        else deck_seek(d, 0);
+                        loads[i].audio_v = vblanks - loads[i].begun;
+                        ui_deck_loaded(i);
+
+                        const cdfs_filelist_entry_t *w = track_file(d->track, "WFM", WFM_BYTES);
+                        const cdfs_filelist_entry_t *c = track_file(d->track, "CVP", UI_COVER_BYTES);
+                        loads[i].waits_wfm = w != NULL;
+                        loads[i].waits_cover = c != NULL;
+                        if (c != NULL) cd_file_request(&loads[i].cover, c->starting_fad, COVER_BUFFER(i), c->size);
+                        else ui_deck_cover(i, NULL);
+                        if (w != NULL) cd_file_request(&loads[i].wfm, w->starting_fad, WFM_BUFFER(i), w->size);
+                }
+                if (loads[i].waits_wfm && loads[i].wfm.done) {
+                        loads[i].waits_wfm = false;
+                        loads[i].wfm_v = vblanks - loads[i].begun;
+                        ui_deck_waveform(i, WFM_BUFFER(i));
+                }
+                if (loads[i].waits_cover && loads[i].cover.done) {
+                        loads[i].waits_cover = false;
+                        loads[i].cover_v = vblanks - loads[i].begun;
+                        ui_deck_cover(i, COVER_BUFFER(i));
+                }
+        }
+}
+
 #if defined(KRETSA_SELFTEST) && KRETSA_SELFTEST != 3
 #define SCRIPTED 1             /* the script drives the decks, not the pad */
 /* Fixed scripts on the VBlank clock (60 Hz); verify_playback.py knows them.
@@ -228,8 +295,9 @@ static void sync_update(void)
  *   20 s  B syncs to A, crossfader centre (both)
  *   25 s  crossfader all A in even seconds, all B in odd ones
  *   35 s  A +2 %, B follows          45 s  B jumps to 1:30, on the beat
- * KRETSA_SELFTEST=4, loading: A plays T000 from 0:00, crossfader all A; every
- *   6 s from 4 s on, the next track is loaded on B. Timings in the status bar.
+ * KRETSA_SELFTEST=4, loading: A plays T000 from 0:00 and B T001, in sync; every
+ *   6 s from 4 s on, the next track is loaded on B. Crossfader all A until 21 s,
+ *   then all B. Timings in the status bar.
  * KRETSA_SELFTEST=3 scripts button presses instead: see pad_script().      */
 static void selftest(void)
 {
@@ -248,8 +316,9 @@ static void selftest(void)
 #elif KRETSA_SELFTEST == 4
         if (t >= 60U * (4 + 6 * step) && step < 10) {
                 step++;
-                load_track(1, track_at(ui.db, step % ui.db->count));
+                load_begin(1, track_at(ui.db, (1 + step) % ui.db->count));
         }
+        if (t >= 60 * 21 && xfade == 0) xfade_set(XFADE_MAX);
 #else
         switch (step) {
         case 0: if (t >= 60 * 10) { xfade_set(XFADE_MAX); step++; } break;
@@ -352,48 +421,20 @@ static void pad_sample(void)
         pad_taps |= pad.held.raw;
 }
 
-/* Start of the cue, loop or grid marker nearest to where the deck is. */
-static uint32_t nearest_cue(const deck_t *d)
-{
-        const int32_t pos = (int32_t)deck_position(d);
-        int32_t best = d->track->grid_frame > 0 ? d->track->grid_frame : 0;
-
-        for (uint32_t i = 0; i < d->track->cue_count; i++) {
-                const int32_t at = (int32_t)d->track->cues[i].start_frame;
-                if (abs(at - pos) < abs(best - pos)) best = at;
-        }
-        return (uint32_t)best;
-}
-
 static void stop_at_cue(deck_t *d)
 {
         const uint32_t cue = nearest_cue(d);
         deck_pause(d);
         deck_seek(d, cue);
 }
-
-static void load_selected(void)
-{
-        const uint8_t f = ui.focus;
-        const bool was_playing = decks[f]->playing;
-
-        /* Loading the deck the other one follows would drag that one to a new
-         * tempo: hand the lead over, so the new track follows instead. */
-        const bool linked = ui.synced[0] || ui.synced[1];
-        ui.synced[0] = ui.synced[1] = false;
-        deck_bend_set(decks[f ^ 1], 0);
-        if (!load_track(f, track_at(ui.db, ui.sel))) {
-                notify("That track's audio file is missing from the disc");
-                return;
-        }
-        if (linked) sync_on(f);
-        if (was_playing) deck_start(decks[f], 0, beat_ref(f));
-}
-
 static void click(const ui_control_t *c)
 {
         deck_t *d = decks[c->deck];
 
+        if (loading(c->deck) && (c->action == UI_PLAY || c->action == UI_CUE || c->action == UI_CUE_PLAY ||
+            c->action == UI_SYNC || c->action == UI_MASTER || c->action == UI_HOTCUE || c->action == UI_SEEK)) {
+                return;                            /* about to change tracks anyway */
+        }
         switch (c->action) {
         case UI_FOCUS:
                 ui.focus = c->deck;
@@ -441,7 +482,9 @@ static void click(const ui_control_t *c)
                 const uint32_t i = ui.top + c->arg;
                 if (i >= ui.db->count) break;
                 if (i == ui.sel) {
-                        load_selected();
+                        if (load_begin(ui.focus, track_at(ui.db, i))) {
+                                notify("Loading %s on deck %c", track_at(ui.db, i)->title, ui.focus ? 'B' : 'A');
+                        }
                 } else {
                         ui.sel = i;
                         notify("Click again to load it on deck %c", ui.focus ? 'B' : 'A');
@@ -507,7 +550,7 @@ static void controls(void)
 
         if (taps & B_B) ui.focus ^= 1;
         deck_t *d = decks[ui.focus];
-        if (taps & B_A) {
+        if ((taps & B_A) && !loading(ui.focus)) {
                 if (d->playing) stop_at_cue(d);
                 else deck_start(d, nearest_cue(d), beat_ref(ui.focus));
         }
@@ -543,6 +586,8 @@ static void controls(void)
         ui.pressed = grabbed != NULL;
 }
 #endif
+static uint32_t longest_pass;              /* slowest trip round the main loop, in VBlanks */
+
 static void status_line(void)
 {
         char s[128];
@@ -552,16 +597,16 @@ static void status_line(void)
                 secs += track_at(ui.db, i)->frames / track_at(ui.db, i)->sample_rate;
         }
 #if defined(KRETSA_SELFTEST) && KRETSA_SELFTEST == 4
-        snprintf(s, sizeof(s), "load in frames: audio %lu waveform %lu cover %lu draw %lu \x7f buffers %lu / %lu s \x7f underruns %lu",
-            load_v.audio, load_v.wfm, load_v.cover, load_v.draw, deck_buffered_x10(&deck_a) / 10,
-            deck_buffered_x10(&deck_b) / 10, deck_a.stats.underruns);
+        snprintf(s, sizeof(s), "ready after (frames): audio %lu cover %lu waveform %lu \x7f longest freeze %lu \x7f buffers %lu / %lu s \x7f underruns %lu",
+            loads[1].audio_v, loads[1].cover_v, loads[1].wfm_v, longest_pass, deck_buffered_x10(&deck_a) / 10,
+            deck_buffered_x10(&deck_b) / 10, deck_a.stats.underruns + deck_b.stats.underruns);
         ui_notice(s);
         return;
 #endif
         snprintf(s, sizeof(s), "%u tracks \x7f %lu:%02lu \x7f on disc \x7f deck buffers %lu s / %lu s \x7f underruns %lu \x7f cd errors %lu",
             ui.db->count, secs / 60, secs % 60, deck_buffered_x10(&deck_a) / 10, deck_buffered_x10(&deck_b) / 10,
             deck_a.stats.underruns + deck_b.stats.underruns,
-            deck_a.stats.cd_errors + deck_b.stats.cd_errors);
+            deck_cd_stats.errors + deck_a.stats.cd_errors + deck_b.stats.cd_errors);
         ui_notice(s);
 }
 
@@ -600,8 +645,11 @@ int main(void)
         uint8_t *cart = (uint8_t *)dram_cart_area_get();
         deck_init(&deck_a, 0, 0, cart);
         deck_init(&deck_b, 4, 4 * DECK_RING_STRIDE, cart + DECK_CART_BYTES);
-        load_track(0, track_at(ui.db, 0));
-        if (ui.db->count > 1) load_track(1, track_at(ui.db, 1));
+        for (uint8_t i = 0; i < 2 && i < ui.db->count; i++) {
+                if (load_begin(i, track_at(ui.db, i))) {
+                        while (loading(i)) load_update();
+                }
+        }
         xfade_set(XFADE_MAX / 2);
 
 #if defined(KRETSA_SELFTEST) && KRETSA_SELFTEST == 2
@@ -610,8 +658,12 @@ int main(void)
         deck_play(&deck_a);
         deck_play(&deck_b);
 #elif defined(SCRIPTED)
-        if (KRETSA_SELFTEST == 4) xfade_set(0);
         deck_play(&deck_a);
+        if (KRETSA_SELFTEST == 4) {
+                xfade_set(0);
+                sync_on(1);
+                deck_start(&deck_b, 0, &deck_a);
+        }
 #endif
         vblanks = 0;
 #ifndef SCRIPTED
@@ -619,8 +671,11 @@ int main(void)
 #endif
 
         /* One pass per frame. The decks don't depend on it keeping up. */
-        uint32_t idle = 0, since = 0, irq = 0, status_at = 0;
+        uint32_t idle = 0, since = 0, irq = 0, status_at = 0, pass_at = vblanks;
         for (;;) {
+                if (vblanks - pass_at > longest_pass && pass_at > 120) longest_pass = vblanks - pass_at;
+                pass_at = vblanks;
+                load_update();
 #ifdef SCRIPTED
                 selftest();
                 sync_update();
