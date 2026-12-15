@@ -3,8 +3,8 @@
     python tools/verify_jumps.py rec.wav [--library library]
 
 Deck A plays T000 from 1:00. Deck B (T001) is the one heard: it jumps between
-hot cues too far apart to be in the cart together, synced to A, then with sync
-off, and at the end A itself jumps. For every jump: how long until the new place
+hot cues, whose starts the cart holds, synced to A, then with sync off; then A
+itself jumps; then B jumps to a place that must come from the disc. For every jump: how long until the new place
 is heard, the longest silence around it, and where the beats fall compared with
 A's. Sync on, they must coincide; sync off, B must stay as far from A's beat as
 it was before the jump (it drifts slowly: nothing holds the tempos together).
@@ -25,7 +25,8 @@ FR, D = v.REF_RATE, 12
 JUMPS = [(4, 'start', 'sync on, B starts'), (10, 1, 'synced'), (20, 4, 'synced'), (30, 7, 'synced'),
          (40, 4, 'synced'), (50, 4, 'synced, in the cart'), (56, 7, 'synced, hurried'), (57, 4, 'synced, hurried'),
          (58, 1, 'synced, hurried'), (59, 3, 'synced, hurried'), (72, 1, 'sync off'), (82, 4, 'sync off'),
-         (92, 4, 'sync off, in the cart'), (106, 4, 'A jumps, B heard'), (116, 'A', 'A heard after it')]
+         (92, 4, 'sync off, in the cart'), (106, 4, 'A jumps, B heard'), (116, 'A', 'A heard after it'),
+         (125, 'far', 'synced, from disc'), (135, 7, 'sync off'), (144, 'far', 'sync off, from disc')]
 
 
 class Region:
@@ -74,6 +75,7 @@ def main():
     cues = {c['hotcue']: c['start_frame'] / FR for c in tb['cues']}
     regions = {k: Region(adp[1], s - 2, s + 14, tb, rb) for k, s in
                [('start', 60)] + [(n, cues[n]) for n in (1, 3, 4, 7)]}
+    regions['far'] = Region(adp[1], 198, 214, tb, rb)
     regions['A'] = Region(adp[0], 197, 222, ta, ratio)
 
     def off_beat(t, key):
@@ -91,13 +93,13 @@ def main():
     print(' at   jump                     lands after   silence   ms off the beat')
     bad, before = 0, 0.0
     for i, (t, key, name) in enumerate(JUMPS):
-        end = min(JUMPS[i + 1][0] if i + 1 < len(JUMPS) else t + 8, t + 9)
+        end = min(JUMPS[i + 1][0] if i + 1 < len(JUMPS) else t + 8, t + 8)
         run = silence = 0
         for q in env[int((t0 + t) * 100):int((t0 + min(end, t + 3)) * 100)]:
             run = run + 1 if q < 40 else 0
             silence = max(silence, run * 10)
         lands = 0.0
-        if isinstance(key, int) and t != 106:
+        if key not in ('start', 'A') and t != 106:
             while lands < end - t and off_beat(t + lands, key) is None:
                 lands += 0.05
         offs, tt = [], t + lands + 0.1
@@ -107,7 +109,7 @@ def main():
         good = [o for o in offs if o is not None]
         free = 'off' in name
         want = before if free else 0.0
-        ok = len(good) >= 0.6 * len(offs) and bool(good) and (silence <= 60 or key == 'start') and (
+        ok = (isinstance(key, str) or lands <= 0.25) and len(good) >= 0.6 * len(offs) and bool(good) and (silence <= 60 or key == 'start') and (
             abs(good[0] - want) < (2 if free else 1)) and (free or max(map(abs, good)) < 1)
         bad += not ok
         if good:

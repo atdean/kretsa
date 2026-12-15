@@ -121,6 +121,11 @@ last 2.2 s played, and everything from a loop's start (or a pending IN) on.
 Far jumps load like a new track does: into the part of the cart ring already
 played, in the background, then the deck switches banks on the beat.
 
+Each deck's 2 MB of cart is a 1.5 MB ring (35 s) and 64 KB (1.5 s) for each of
+the eight hot cues, from up to half a beat before the cue. They are read once
+both decks have 5 s buffered. A jump to one plays the stored copy while the ring
+refills from where it ends.
+
 SCU interrupts go through the BIOS, which doesn't save MACH/MACL. `src/irq.c`
 wraps the handlers; anything that installs another one must do the same.
 

@@ -163,8 +163,16 @@ static void set_rate(deck_t *d)
 }
 /* ------------------------------------------------------------------ decoder */
 
+static uint8_t *cue_block(const deck_t *d, uint32_t k, uint32_t block)
+{
+        return d->cart + (DECK_CART_BLOCKS + k * DECK_CUE_BLOCKS + block - d->cues[k].first) * BLOCK_BYTES;
+}
+
 static inline const uint8_t *cart_block(const deck_t *d, uint32_t block)
 {
+        if (d->cue >= 0 && block >= d->cues[d->cue].first && block < d->cues[d->cue].end) {
+                return cue_block(d, (uint32_t)d->cue, block);
+        }
         return d->cart + ((block + d->origin) % DECK_CART_BLOCKS) * BLOCK_BYTES;
 }
 
@@ -417,6 +425,7 @@ void deck_init(deck_t *d, uint8_t first_slot, uint32_t ram_offset, uint8_t *cart
         memset(d, 0, sizeof(*d));
         d->cart = cart;
         d->hold_block = DECK_NO_HOLD;
+        d->cue = -1;
         /* 64 KB of high work RAM (SCU DMA can't read low work RAM) */
         d->stage = memalign(16, DECK_SEGS * sizeof(*d->stage));
         assert(d->stage != NULL);
@@ -444,14 +453,16 @@ void deck_init(deck_t *d, uint8_t first_slot, uint32_t ram_offset, uint8_t *cart
 enum job_kind {
         JOB_STREAM,                        /* more of the track a deck is playing */
         JOB_NEXT,                          /* start of the track being loaded */
-        JOB_FILE                           /* a whole file to memory */
+        JOB_FILE,                          /* a whole file to memory */
+        JOB_CUE                            /* the start of a hot cue */
 };
 
 static struct {
         bool busy;
         enum job_kind kind;
-        deck_t *deck;                      /* JOB_STREAM, JOB_NEXT */
+        deck_t *deck;                      /* all but JOB_FILE */
         cd_file_t *file;                   /* JOB_FILE */
+        uint32_t cue;                      /* JOB_CUE */
         uint32_t block;                    /* next block to receive */
         uint32_t left;                     /* blocks still to come */
         uint32_t copying;                  /* blocks the DMAC is copying now */
@@ -577,6 +588,7 @@ static bool cd_copy_finish(void)
         switch (cd_job.kind) {
         case JOB_STREAM: cd_job.deck->fill_block = cd_job.block; break;
         case JOB_NEXT:   cd_job.deck->next.got = cd_job.block; break;
+        case JOB_CUE:    cd_job.deck->cues[cd_job.cue].got = cd_job.block; break;
         case JOB_FILE:
                 cd_job.file->got = cd_job.block;
                 if (cd_job.block >= cd_job.file->blocks) {
@@ -636,6 +648,8 @@ static void cd_job_poll(void)
         uint8_t *dst;
         if (cd_job.kind == JOB_FILE) {
                 dst = cd_job.file->dst + cd_job.block * BLOCK_BYTES;
+        } else if (cd_job.kind == JOB_CUE) {
+                dst = cue_block(cd_job.deck, cd_job.cue, cd_job.block);
         } else {
                 const uint32_t origin = cd_job.kind == JOB_NEXT ? cd_job.deck->next.origin : cd_job.deck->origin;
                 const uint32_t run = ring_run(cd_job.block, origin);
@@ -1125,6 +1139,57 @@ void deck_jump_begin(deck_t *d, uint32_t frame)
         next_begin(d, d->track, d->fad, (frame > FETCH_LEAD ? frame - FETCH_LEAD : 0) / FRAMES_PER_BLOCK);
 }
 
+/* Which part of the track to store for each hot cue: from half a beat before
+ * it, as a jump may land there to be on the beat. */
+static void cues_plan(deck_t *d)
+{
+        uint32_t before = deck_half_beats(d, 1) + 512;
+
+        if (before > FETCH_LEAD) before = FETCH_LEAD;
+        memset(d->cues, 0, sizeof(d->cues));
+        d->cue = -1;
+        for (uint32_t i = 0; i < d->track->cue_count; i++) {
+                const trackdb_cue_t *q = &d->track->cues[i];
+                if (q->hotcue < 0 || q->hotcue >= DECK_CUES || q->start_frame >= d->frames) continue;
+                const uint32_t first = (q->start_frame > before ? q->start_frame - before : 0) / FRAMES_PER_BLOCK;
+                const uint32_t end = first + DECK_CUE_BLOCKS;
+                d->cues[q->hotcue].first = first;
+                d->cues[q->hotcue].got = first;
+                d->cues[q->hotcue].end = end < d->blocks ? end : d->blocks;
+        }
+}
+
+bool deck_cue_enter(deck_t *d, uint32_t frame)
+{
+        const uint32_t half = deck_half_beats(d, 1);
+
+        for (uint32_t i = 0; i < d->track->cue_count; i++) {
+                const trackdb_cue_t *q = &d->track->cues[i];
+                if (q->start_frame != frame || q->hotcue < 0 || q->hotcue >= DECK_CUES) continue;
+                const uint32_t k = (uint32_t)q->hotcue, end = d->cues[k].end;
+                /* all there, and enough of it wherever the beat puts us? */
+                if (d->cues[k].got < end || end == 0) continue;
+                if (end < d->blocks && (frame + half) / FRAMES_PER_BLOCK + DECK_START_BLOCKS > end) continue;
+
+                settle(d);
+                cd_lock++;
+                /* What follows the stored part is needed soon */
+                if (cd_job.busy && (cd_job.kind != JOB_STREAM || cd_job.deck == d ||
+                    cd_job.deck->fill_block - cd_job.deck->decode_block > DECK_URGENT_BLOCKS)) {
+                        cd_job_cancel();
+                }
+                d->feeding = false;        /* what is heard now has 180 ms left in sound RAM */
+                d->loop.on = false;
+                d->hold_block = DECK_NO_HOLD;
+                d->cue = (int8_t)k;
+                d->decode_block = d->floor_block = d->cues[k].first;
+                d->fill_block = end;
+                cd_lock--;
+                return true;
+        }
+        return false;
+}
+
 void deck_load_cancel(deck_t *d)
 {
         cd_lock++;
@@ -1147,6 +1212,7 @@ void deck_load_commit(deck_t *d)
         d->swapping = true;
         d->loop.on = false;
         d->hold_block = DECK_NO_HOLD;
+        const bool new_track = d->track != d->next.track || d->next.first == 0;
         d->track = d->next.track;
         d->fad = d->next.fad;
         d->origin = d->next.origin;
@@ -1155,6 +1221,7 @@ void deck_load_commit(deck_t *d)
         d->fill_block = d->next.got;
         d->decode_block = d->floor_block = d->next.first;
         d->next.track = NULL;
+        if (new_track) cues_plan(d);
         d->bend_x100 = 0;
         set_rate(d);
         cd_lock--;
@@ -1317,6 +1384,19 @@ static void stream_service(deck_t *const decks[], uint32_t count)
                         cd_file_t * const f = cd_files[0];
                         cd_job_start(JOB_FILE, NULL, f, f->fad, f->got, f->blocks - f->got);
                         return;
+                }
+        }
+        /* Hot cues, once both decks can wait */
+        if (pick == NULL || least >= DECK_LOW_BLOCKS) {
+                for (uint32_t i = 0; i < count; i++) {
+                        deck_t * const d = decks[i];
+                        for (uint32_t k = 0; k < DECK_CUES && d->track != NULL; k++) {
+                                if (d->cues[k].got < d->cues[k].end) {
+                                        cd_job.cue = k;
+                                        cd_job_start(JOB_CUE, d, NULL, d->fad, d->cues[k].got, d->cues[k].end - d->cues[k].got);
+                                        return;
+                                }
+                        }
                 }
         }
         if (pick != NULL) {

@@ -78,21 +78,23 @@ down, double-click to centre. GAIN is ±12 dB; HI, MID and LOW go from silent to
 and a high-pass to the right.
 
 Jumps (hot cues, overview, CUP) keep the beat: the other deck's with SYNC on,
-else the one the deck was on. Places not in the RAM cart take about 0.6 s; the
-deck plays on until then.
+else the one the deck was on. Hot cues are kept in the RAM cart and land within
+about 0.25 s; they are read in the seconds after a track loads. Other places
+that aren't in the cart take about 0.7 s; the deck plays on until then.
 
 Loops: 1/2 to 32 loop that many beats from the nearest beat; another length
 changes the running loop, the lit one ends it. Or click IN, then OUT; OUT again
 ends it. Ends snap to the beatgrid. Hot cues that hold a loop (green) start it.
-Jumping out of a loop ends it. The longest loop is 33 seconds. Click a track to select it, click
-again to load it on the active deck.
+Jumping out of a loop ends it. The longest loop is 25 seconds.
+
+Click a track to select it, click again to load it on the active deck.
 
 **Beat sync** matches the tempo, starts and jumps on the other deck's beat, and
 keeps steering so the beats stay together. Without it, beatmatch by hand with
 the tempo fader and the nudge. It relies on the beatgrids: check them with
 `python tools/check_grids.py`, which compares each grid with the actual kicks.
-How `src/deck.c` plays a track: CD → (background reads, SH-2 DMA) → 2 MB cart
-ring per deck → (ADPCM decode on the SH-2) → work RAM → (SCU DMA) → ring
+How `src/deck.c` plays a track: CD → (background reads, SH-2 DMA) → 1.5 MB
+cart ring per deck → (ADPCM decode on the SH-2) → work RAM → (SCU DMA) → ring
 buffers in sound RAM → SCSP slots, which do pitch and level → the SCSP's DSP,
 which runs the EQ and filter (`tools/dsp/eq.py` assembles and simulates its
 program; `--check` prints the frequency response). Each deck has two

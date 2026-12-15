@@ -3,7 +3,7 @@
  * it on the master SH-2 and plays it on two SCSP slots (left, right) that
  * loop over ring buffers in sound RAM. The SCSP does the pitch (OCT/FNS).
  *
- *   CD --(VBlank-IN + SH-2 DMA, background reads)--> cart ring (2 MB, 1024 blocks)
+ *   CD --(VBlank-IN + SH-2 DMA, background reads)--> cart ring (1.5 MB, 768 blocks)
  *   cart ring --(VBlank-IN: ADPCM decode)--> work RAM --(SCU DMA)-->
  *       sound RAM rings (4 x 4096 samples)
  *   sound RAM rings --(SCSP slots, looping)--> DAC
@@ -23,21 +23,23 @@
 #define DECK_SEG_SAMPLES   4096
 #define DECK_SEGS          4
 #define DECK_RING_SAMPLES  (DECK_SEG_SAMPLES * DECK_SEGS)
-#define DECK_CART_BLOCKS   1024            /* 2 MB of cart = 47 s of audio */
+#define DECK_CART_BLOCKS   768             /* cart ring: 1.5 MB = 35 s of audio */
+#define DECK_CUES          8               /* and the start of each hot cue, ... */
+#define DECK_CUE_BLOCKS    32              /* ... 64 KB = 1.5 s */
 #define DECK_PRIME_BLOCKS  48              /* background read while a deck is low: 96 KB, 2.2 s */
 #define DECK_LOW_BLOCKS    108             /* 5 s */
-#define DECK_URGENT_BLOCKS 20              /* 0.9 s: a playing deck this low goes before anything */
+#define DECK_URGENT_BLOCKS 28              /* 1.3 s: a playing deck this low goes before anything */
 #define DECK_READ_BLOCKS   64              /* background read: 128 KB, 3 s of audio, few seeks */
 #define CD_TIMEOUT_VBLANKS 90              /* 1.5 s without a sector: start the read again */
 #define CD_COPY_SECTORS    16              /* most sectors copied per main-loop pass */
 #define DECK_KEEP_BLOCKS   48              /* played blocks that stay in the cart: 2.2 s */
-#define DECK_LOOP_BLOCKS   720             /* longest loop: 33 s */
+#define DECK_LOOP_BLOCKS   560             /* longest loop: 25 s */
 #define DECK_LOOP_MIN      4096            /* shortest loop, in frames: 93 ms */
 #define DECK_START_BLOCKS  12              /* blocks that must be there to start (0.5 s) */
 #define DECK_FETCH_BLOCKS  40              /* blocking read after a cold seek: 80 KB, 1.8 s */
 #define DECK_RING_STRIDE   0x9000          /* sound RAM per ring: 32 KB, a guard sample, slack */
 #define DECK_PITCH_MAX     800             /* +-8 % */
-#define DECK_CART_BYTES    (DECK_CART_BLOCKS * 2048)
+#define DECK_CART_BYTES    ((DECK_CART_BLOCKS + DECK_CUES * DECK_CUE_BLOCKS) * 2048)
 
 typedef struct deck_stats {
         uint32_t underruns;                /* blocks the decoder found missing */
@@ -95,6 +97,10 @@ typedef struct deck {
                 uint8_t li, ri;
         } loop;
         volatile uint32_t hold_block;      /* a loop may start here soon; DECK_NO_HOLD = none */
+        /* The start of each hot cue, read once the track is loaded. `cue` is the
+         * one last jumped to: its blocks come from there, not from the ring. */
+        struct { uint32_t first, end; volatile uint32_t got; } cues[DECK_CUES];
+        int8_t cue;                        /* -1 = none */
         bool seg_wrap[DECK_SEGS];          /* the loop wraps inside this segment */
 
         /* the track being loaded, next to the one still playing */
@@ -135,6 +141,9 @@ bool deck_load_ready(const deck_t *d);
 bool deck_has(const deck_t *d, uint32_t frame);
 void deck_jump_begin(deck_t *d, uint32_t frame);
 void deck_load_cancel(deck_t *d);
+/* Or, if the frame is a hot cue whose start is stored already: move the deck's
+ * buffer there. Follow with deck_start() or deck_seek(), at once. */
+bool deck_cue_enter(deck_t *d, uint32_t frame);
 void deck_load_commit(deck_t *d);
 
 /* Read a file in the background, after anything the decks need. dst must have

@@ -234,7 +234,7 @@ static uint32_t loop_in_at[2];
 
 static void no_loop(void)
 {
-        notify("No room for that loop: up to 33 seconds, inside the track");
+        notify("No room for that loop: up to 25 seconds, inside the track");
 }
 
 static void __unused loop_go(uint8_t i, uint32_t start, uint32_t end)
@@ -276,7 +276,7 @@ static void __unused loop_out(uint8_t i)
         if (d->loop.on) {
                 deck_loop_off(d);
         } else if (!deck_held(d)) {
-                notify("Click IN first, then OUT up to 33 seconds later");
+                notify("Click IN first, then OUT up to 25 seconds later");
         } else {
                 const uint32_t start = loop_in_at[i], pos = deck_position(d), beat = deck_half_beats(d, 2);
                 uint32_t end = deck_nearest_beat(d, pos);
@@ -290,8 +290,8 @@ static void __unused loop_out(uint8_t i)
 }
 
 /* ------------------------------------------------------------------ jumps
- * Audio that is in the cart plays at once. Anything further away is read in
- * the background while the deck plays on where it is, and then it jumps. */
+ * Audio that is in the cart plays at once, hot cues included. Anything
+ * further away is read in the background while the deck plays on where it is, and then it jumps. */
 static struct {
         bool on, play;
         uint32_t frame, loop;              /* loop: length to loop from there, 0 = none */
@@ -336,7 +336,7 @@ static void __unused jump(uint8_t i, uint32_t frame, bool play, uint32_t loop)
         jumps[i].frame = frame;
         jumps[i].play = play;
         jumps[i].loop = loop;
-        if (deck_has(decks[i], frame)) {
+        if (deck_has(decks[i], frame) || deck_cue_enter(decks[i], frame)) {
                 jump_now(i);
         } else {
                 jumps[i].on = true;
@@ -467,16 +467,17 @@ static const int8_t eq_script[][4] = {     /* low, mid, hi, filter */
 #if KRETSA_SELFTEST == 6 || KRETSA_SELFTEST == 7
 /* A plays T000 from 1:00, alone; at 36 s B (T001, from 1:00) syncs to it and is
  * the one heard. Actions: n > 0 = loop button n (half beats), or: */
-enum { T_IN = -1, T_OUT = -2, T_B = -3, T_HEAR = -4, T_CUE = -5, T_SYNC = -6, T_FREE = -7, T_JUMP_A = -8,
+enum { T_IN = -1, T_OUT = -2, T_B = -3, T_HEAR = -4, T_CUE = -5, T_SYNC = -6, T_FREE = -7, T_JUMP_A = -8, T_FAR = -9,
         T_HOT = -20 /* and up: hot cue 1, 2 ... */ };
 static const struct { uint8_t at, deck; int8_t act; } loop_script[] = {
-#if KRETSA_SELFTEST == 7   /* B's hot cues 2, 4, 5 and 8 are too far apart to be in the cart together */
+#if KRETSA_SELFTEST == 7   /* hot cues come from the cart, T_FAR (3:20, no cue) from the disc */
         { 4, 1, T_B },
         { 10, 1, T_HOT + 1 }, { 20, 1, T_HOT + 4 }, { 30, 1, T_HOT + 7 }, { 40, 1, T_HOT + 4 },
         { 50, 1, T_HOT + 4 },                                               /* still in the cart */
         { 56, 1, T_HOT + 7 }, { 57, 1, T_HOT + 4 }, { 58, 1, T_HOT + 1 }, { 59, 1, T_HOT + 3 },
         { 70, 1, T_FREE }, { 72, 1, T_HOT + 1 }, { 82, 1, T_HOT + 4 }, { 92, 1, T_HOT + 4 },
-        { 100, 1, T_SYNC }, { 106, 0, T_JUMP_A }, { 116, 0, T_HEAR }        /* the leading deck jumps */
+        { 100, 1, T_SYNC }, { 106, 0, T_JUMP_A }, { 116, 0, T_HEAR },       /* the leading deck jumps */
+        { 124, 1, T_HEAR }, { 125, 1, T_FAR }, { 134, 1, T_FREE }, { 135, 1, T_HOT + 7 }, { 144, 1, T_FAR }
 };
 #else
         { 4, 0, 8 },            /* 4 beats ... */
@@ -527,7 +528,8 @@ static void selftest(void)
                 else if (act == T_FREE) sync_off();
                 else if (act == T_SYNC) sync_on(i);
                 else if (act == T_JUMP_A) jump(0, 44100 * 200, true, 0);
-                else if (act < T_JUMP_A) hotcue(i, (int8_t)(act - T_HOT));
+                else if (act == T_FAR) jump(i, 44100 * 200, true, 0);
+                else if (act < T_FAR) hotcue(i, (int8_t)(act - T_HOT));
                 else if (act == T_B) {
                         sync_on(1);
                         jump(1, 44100 * 60, true, 0);
@@ -862,7 +864,14 @@ static void status_line(void)
         for (uint32_t i = 0; i < ui.db->count; i++) {
                 secs += track_at(ui.db, i)->frames / track_at(ui.db, i)->sample_rate;
         }
-#if defined(KRETSA_SELFTEST) && (KRETSA_SELFTEST == 4 || KRETSA_SELFTEST == 7)
+#if defined(KRETSA_SELFTEST) && KRETSA_SELFTEST == 7
+        snprintf(s, sizeof(s), "longest freeze %lu \x7f underruns %lu / %lu \x7f cd errors %lu \x7f buffers %lu / %lu s", longest_pass,
+            deck_a.stats.underruns, deck_b.stats.underruns, deck_cd_stats.errors,
+            deck_buffered_x10(&deck_a) / 10, deck_buffered_x10(&deck_b) / 10);
+        ui_notice(s);
+        return;
+#endif
+#if defined(KRETSA_SELFTEST) && KRETSA_SELFTEST == 4
         snprintf(s, sizeof(s), "ready after (frames): audio %lu cover %lu waveform %lu \x7f longest freeze %lu \x7f buffers %lu / %lu s \x7f underruns %lu",
             loads[1].audio_v, loads[1].cover_v, loads[1].wfm_v, longest_pass, deck_buffered_x10(&deck_a) / 10,
             deck_buffered_x10(&deck_b) / 10, deck_a.stats.underruns + deck_b.stats.underruns);
