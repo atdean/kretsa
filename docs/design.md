@@ -45,12 +45,14 @@ squashed.)
   CRT mode is a setting for tube TVs.
 - VRAM: a 704x480 8 bpp bitmap won't fit VDP2's 512 KB alongside anything
   else, so the chassis must be 8x8 cells (the plan anyway).
-- VDP1 in double interlace draws alternate fields: the command list renders
-  each field's lines; moving parts redraw every field (see libyaul-examples
-  `vdp1-interlace`). Framebuffer stays 1024x256 8 bpp.
-- To verify against the VDP2 manual: background layer count and VRAM access
-  limits in hi-res. They decide whether the waveforms can be their own NBGs
-  or must be VDP1.
+- No VDP1 so far: nothing needs sprites, and libyaul's VDP1 sync wants the SCU
+  DMA level the audio uses.
+- Layers: hi-res gives each VRAM bank 4 access slots per 8 dots (VDP2 manual,
+  ch. 3). One 256-colour and two 16-colour cell layers fit, see Hardware mapping.
+- The waveforms scroll once per frame (30 Hz), not per field: otherwise their
+  edges comb on displays that weave the fields together.
+- 704 mode runs the Saturn at its faster clock. Switching raises an NMI, which
+  halts the SH-2 DMA controller until its flag is cleared (see deck.c).
 - Not usable: libyaul's `HIRESO_AE/BE` 640/704x480 progressive modes need a
   31 kHz monitor.
 
@@ -90,9 +92,18 @@ the rows are: top bar 28, decks + mixer 244, FX row 32, browser 140, status 14.
 
 ## Hardware mapping
 
-- **VDP2 NBG0/NBG1:** the static chassis as 8x8 tiles. Panels are very
-  tileable, which keeps VRAM use low.
-- **VDP2 NBG2/NBG3:** the two scrolling waveforms. Each is a tile strip
-  redrawn at its leading edge only, and scrolled with the scroll registers.
-- **VDP1:** knob/fader/LED sprites (a few rotation frames per knob), cover
-  art, text, playheads.
+Implemented in `src/ui.c`:
+
+- **NBG0, 256 colours: the panels.** Every screen cell has its own 8x8 cell in
+  VRAM (338 KB), so it works as a framebuffer: text, buttons, meters, faders
+  and covers are drawn into it when they change. The static art is generated at
+  build time by `tools/mockup/build_ui.py` from the mockup's drawing code.
+- **NBG1 and NBG2, 16 colours: the waveforms** of decks A and B. Each is a ring
+  of 512 x 104 pixels, drawn 8 columns at a time ahead of the playhead and
+  scrolled by hardware behind transparent holes in NBG0. Window 0 (the left
+  half of the screen) keeps each one in its own deck.
+- **Palettes:** bank 0 panels and browser thumbnails, banks 1 and 2 the same
+  panel colours plus 128 for each deck's cover, bank 3 the waveforms.
+
+Not on screen for real yet: EQ, filter, gain, headphone cue, FX, loop and hot-cue
+buttons, playlists, search, SD card, CRT mode. They are drawn unlit.

@@ -18,7 +18,7 @@ cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md
 | `tools/toolchain/setup-wsl.sh` | Builds the SH-2 GCC + libyaul in WSL |
 | `tools/run-mednafen.sh` | Launches a disc image in Mednafen with the 4 MB cart |
 | `tools/verify_playback.py` | Checks a Mednafen recording of the self-test build against the track |
-| `tools/mockup/` | Pixel-art UI mockup renderer (704x480i) |
+| `tools/mockup/` | UI drawing code: mockup renderer, and `build_ui.py`, which generates the Saturn's panels, palette and fonts at build time |
 | `tracks/overrides.json` | Metadata/cover corrections applied on top of MP3 tags |
 | `source-tracks/`, `tracks/covers/` | Your music and cover art (git-ignored) |
 | `library/` | Generated track library (git-ignored) |
@@ -50,10 +50,10 @@ analysis stored inside the MP3s (ID3 `PRIV:TRAKTOR4`). Without it, only the
 `TBPM` tag is used and the grid is unknown. Formats are documented in
 `tools/satdj/adpcm.py` and `tools/satdj/dbformat.py`.
 
-## Two-deck test (current build)
+## Using it (current build)
 
-Boots, finds the cart and library, loads tracks 1 and 2 and plays deck A.
-Pad 1 controls the deck in [brackets]:
+Boots into the two-deck screen with tracks 1 and 2 loaded. Pad 1 controls the
+deck whose letter is lit:
 
 | Button | Does |
 |---|---|
@@ -74,7 +74,8 @@ All of it runs from the VBlank interrupt, so slow UI code can't starve it.
 
 Self-test builds play a fixed script; record them in Mednafen and compare with
 a reference decode. 1 = one deck (pitch, seek, pause), 2 = two decks
-(crossfader, sync, mix).
+(crossfader, sync, mix). 3 presses buttons on a schedule; check its end state
+by eye (see `pad_script()` in `src/main.c`).
 
 ```bash
 cmake --preset saturn-debug -B build/selftest2 -DKRETSA_SELFTEST=2 && cmake --build build/selftest2

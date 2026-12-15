@@ -27,6 +27,7 @@
 #define DECK_PRIME_BLOCKS  24              /* read after a cold seek or when low: 48 KB, 1.1 s of audio */
 #define DECK_LOW_BLOCKS    108             /* 5 s */
 #define DECK_READ_BLOCKS   64              /* background read: 128 KB, 3 s of audio, few seeks */
+#define CD_TIMEOUT_VBLANKS 90              /* 1.5 s without a sector: start the read again */
 #define CD_COPY_SECTORS    16              /* most sectors copied per main-loop pass */
 #define DECK_CART_BYTES    (DECK_CART_BLOCKS * 2048)
 
@@ -65,6 +66,8 @@ typedef struct deck {
         uint8_t write_seg;                 /* next ring segment to fill */
         volatile uint8_t play_seg;         /* segment being heard, from SCSP CA */
         volatile uint32_t start_vblank;
+        volatile uint32_t pos;             /* frame being heard, advanced every VBlank */
+        uint32_t pos_frac, pos_inc;        /* 16.16 */
         uint32_t seg_frame[DECK_SEGS];     /* first track frame in each segment */
 
         int16_t pitch_x100;                /* pitch in 1/100 % (e.g. 120 = +1.20 %) */
@@ -94,6 +97,8 @@ void deck_seek(deck_t *d, uint32_t frame);
 void deck_pitch_set(deck_t *d, int16_t pitch_x100);
 /* Mixer attenuation for this deck (crossfader, channel fader). */
 void deck_fader_set(deck_t *d, uint8_t tl);
+/* Blocking read for the main program; safe while decks are streaming. */
+bool deck_cd_read(uint32_t fad, void *dst, uint32_t bytes);
 /* Set d's pitch so its tempo matches master's (tempo sync, no phase yet). */
 void deck_sync_to(deck_t *d, const deck_t *master);
 /* Effective tempo in 1/100 BPM. */
@@ -111,7 +116,7 @@ extern volatile uint32_t deck_vblanks;
 
 
 
-/* Frame now being heard (segment accuracy, ~93 ms). */
+/* Frame now being heard (within about a VBlank, 17 ms). */
 uint32_t deck_position(const deck_t *d);
 /* Seconds of audio buffered in cart RAM ahead of the decoder, x10. */
 uint32_t deck_buffered_x10(const deck_t *d);

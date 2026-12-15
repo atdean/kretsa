@@ -88,6 +88,13 @@ static uint16_t pitch_word(int16_t pitch_x100)
         return (uint16_t)(((oct & 0xF) << 11) | (fns & 0x3FF));
 }
 
+/* Track frames played per VBlank at this OCT/FNS, 16.16 (44100 / 59.94 Hz). */
+static uint32_t frames_per_vblank(uint16_t pw)
+{
+        const uint32_t inc = (uint32_t)(((uint64_t)48217129 * (1024 + (pw & 0x3FF))) >> 10);
+        return (pw & 0x7800) ? inc >> 1 : inc;        /* OCT is 0 or -1 */
+}
+
 static void slot_setup(uint8_t slot, uint32_t sa, uint8_t pan)
 {
         scsp_slot_word_set(slot, SCSP_SLOT_WORD_KYONEX,
@@ -317,7 +324,7 @@ static void fill_segment(deck_t *d, uint8_t seg)
                 SOUND_RAM(d->ram_l)[DECK_RING_SAMPLES] = l[0];
                 SOUND_RAM(d->ram_r)[DECK_RING_SAMPLES] = r[0];
         }
-        const uint32_t us = (uint32_t)ticks * 1000 / CPU_FRT_NTSC_320_128_COUNT_1MS;
+        const uint32_t us = (uint32_t)ticks * 1000 / CPU_FRT_NTSC_352_128_COUNT_1MS;
         d->stats.decode_us = us;
         if (us > d->stats.decode_us_max) d->stats.decode_us_max = us;
 }
@@ -372,6 +379,7 @@ static struct {
         uint32_t copying;                  /* blocks the DMAC is copying now */
         uint32_t size, t_start, t_first;
         uint32_t empty_at;                 /* VBlank of the last empty poll */
+        uint32_t heard_at;                 /* VBlank of the last sector (or the start) */
 } cd_job;
 
 deck_cd_stats_t deck_cd_stats;
@@ -428,6 +436,7 @@ static void cd_job_start(deck_t *d, uint32_t n)
         cd_job.size = n;
         cd_job.t_start = deck_vblanks;
         cd_job.t_first = 0;
+        cd_job.heard_at = deck_vblanks;
         cd_job.copying = 0;
 }
 
@@ -494,8 +503,15 @@ static void cd_job_poll(void)
         if (ready == 0) {
                 deck_cd_stats.empty++;
                 cd_job.empty_at = deck_vblanks;
+                /* The drive can drop a play command (disc busy, read error):
+                 * give up on a silent one and let the next VBlank retry. */
+                if (deck_vblanks - cd_job.heard_at > CD_TIMEOUT_VBLANKS) {
+                        d->stats.cd_errors++;
+                        cd_job.deck = NULL;
+                }
                 return;
         }
+        cd_job.heard_at = deck_vblanks;
         if (cd_job.t_first == 0) cd_job.t_first = deck_vblanks;
         if (ready > cd_job.left) ready = cd_job.left;
         if (ready > CD_COPY_SECTORS) ready = CD_COPY_SECTORS;
@@ -527,6 +543,9 @@ static void cd_job_poll(void)
                 .bus_mode = CPU_DMAC_BUS_MODE_CYCLE_STEAL
         };
         cpu_dmac_channel_config_set(&cfg);
+        /* An NMI halts the DMAC until its flag is cleared, and changing to a
+         * 352/704-dot mode raises one (the SMPC switches the clock). */
+        cpu_dmac_enable();
         cpu_dmac_channel_start(CD_DMAC_CH);
         cd_job.copying = ready;
 }
@@ -546,8 +565,24 @@ void decks_service(deck_t *const decks[], uint32_t count)
         deck_t * const d = decks[monitored];
 
         deck_vblanks++;
+        for (uint32_t i = 0; i < count; i++) {
+                if (decks[i]->active) {
+                        const uint32_t f = decks[i]->pos_frac + decks[i]->pos_inc;
+                        decks[i]->pos_frac = f & 0xFFFF;
+                        decks[i]->pos += f >> 16;
+                }
+        }
         if (d->active && deck_vblanks - d->start_vblank >= 2) {
-                d->play_seg = scsp_ca_get() & (DECK_SEGS - 1);
+                const uint8_t seg = scsp_ca_get() & (DECK_SEGS - 1);
+                if (seg != d->play_seg) {
+                        /* It entered this segment within the last two VBlanks:
+                         * hold the running clock to that. */
+                        const uint32_t lo = d->seg_frame[seg];
+                        const uint32_t hi = lo + (d->pos_inc >> 15) + 64;
+                        if (d->pos < lo) d->pos = lo;
+                        if (d->pos > hi) d->pos = hi;
+                        d->play_seg = seg;
+                }
                 deck_service(d);
         }
         monitored = (monitored + 1) % count;
@@ -580,6 +615,9 @@ static void start(deck_t *d)
         scsp_slot_word_set(d->slot_r, SCSP_SLOT_WORD_OCT_FNS, pw);
         dma_drain();                       /* the first segments must be in place */
         d->play_seg = 0;
+        d->pos = d->seg_frame[0];
+        d->pos_frac = 0;
+        d->pos_inc = frames_per_vblank(pw);
         d->start_vblank = deck_vblanks;
         slots_key(d, true);
         d->active = true;
@@ -645,6 +683,7 @@ void deck_pitch_set(deck_t *d, int16_t pitch_x100)
 {
         d->pitch_x100 = pitch_x100;
         const uint16_t pw = pitch_word(pitch_x100);
+        d->pos_inc = frames_per_vblank(pw);
         scsp_slot_word_set(d->slot_l, SCSP_SLOT_WORD_OCT_FNS, pw);
         scsp_slot_word_set(d->slot_r, SCSP_SLOT_WORD_OCT_FNS, pw);
 }
@@ -724,11 +763,21 @@ uint32_t deck_position(const deck_t *d)
         if (!d->active) {
                 return d->frame;
         }
-        return d->seg_frame[d->play_seg];
+        const uint32_t pos = d->pos;
+        return (pos < d->frames) ? pos : d->frames;
 }
 
 uint32_t deck_buffered_x10(const deck_t *d)
 {
         const uint32_t blocks = d->fill_block - d->decode_block;
         return blocks * FRAMES_PER_BLOCK * 10 / 44100;
+}
+
+bool deck_cd_read(uint32_t fad, void *dst, uint32_t bytes)
+{
+        cd_lock++;
+        cd_job_cancel();
+        const bool ok = cd_block_sectors_read(fad, dst, bytes) == 0;
+        cd_lock--;
+        return ok;
 }

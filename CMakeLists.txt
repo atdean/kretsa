@@ -37,14 +37,27 @@ set(KRETSA_SELFTEST 0 CACHE STRING
 
 option(KRETSA_BENCH "Boot into the bus benchmark (src/bench.c) instead of the decks" OFF)
 
+# The panels, palette and fonts come from the mockup's drawing code.
+find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+set(ui_dir "${CMAKE_CURRENT_BINARY_DIR}/ui")
+set(ui_src "${CMAKE_CURRENT_SOURCE_DIR}/tools/mockup")
+add_custom_command(
+    OUTPUT "${ui_dir}/UI.BIN" "${ui_dir}/ui_gen.h"
+    COMMAND Python3::Interpreter "${ui_src}/build_ui.py" "${ui_dir}"
+    DEPENDS "${ui_src}/build_ui.py" "${ui_src}/render_mockup.py" "${ui_src}/fonts.py" "${ui_src}/pixel.py"
+    COMMENT "Drawing the UI panels"
+    VERBATIM)
+
 add_executable(kretsa
     src/main.c
     src/deck.c
+    src/ui.c
     src/bench.c
+    "${ui_dir}/ui_gen.h"
 )
-target_include_directories(kretsa PRIVATE src)
+target_include_directories(kretsa PRIVATE src "${ui_dir}")
 # The ADPCM decoder runs in the VBlank interrupt for both decks: always optimise it.
-set_source_files_properties(src/deck.c PROPERTIES COMPILE_OPTIONS "-O2")
+set_source_files_properties(src/deck.c src/ui.c PROPERTIES COMPILE_OPTIONS "-O2")
 if(KRETSA_BENCH)
     target_compile_definitions(kretsa PRIVATE KRETSA_BENCH)
 endif()
@@ -59,6 +72,6 @@ saturn_add_disc(kretsa
     PROGRAM kretsa
     TITLE "Kretsa"
     VERSION V0.100
-    FILES disc/ABS.TXT disc/BIB.TXT disc/CPY.TXT
+    FILES disc/ABS.TXT disc/BIB.TXT disc/CPY.TXT "${ui_dir}/UI.BIN"
     DIRECTORIES ${library_dirs}
 )

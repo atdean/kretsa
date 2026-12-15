@@ -1,9 +1,9 @@
-﻿"""Convert a folder of MP3s into the Saturn DJ track library.
+"""Convert a folder of MP3s into the Saturn DJ track library.
 
     python tools/trackconv.py source-tracks [--preview build/preview]
 
 Per track it writes TRACKS/Tnnn.ADP (4-bit ADPCM, sector-aligned),
-Tnnn.WFM (waveform), Tnnn.CVR (64x64 cover) and one TRACKS/TRACKS.DB with
+Tnnn.WFM (waveform), Tnnn.CVR (64x64 cover), Tnnn.CVP (cover for the UI) and one TRACKS/TRACKS.DB with
 metadata, BPM, beatgrid anchor, key, autogain and cue points. Beatgrid/cues
 come from Traktor's own analysis (ID3 PRIV TRAKTOR4) when present.
 
@@ -14,6 +14,7 @@ import argparse
 import json
 import math
 import os
+import struct
 import subprocess
 import sys
 import wave
@@ -22,6 +23,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mockup.pixel import median_cut, nearest  # noqa: E402
 from satdj import adpcm, dbformat, id3, traktor  # noqa: E402
 
 RATE = 44100
@@ -154,6 +156,21 @@ def cover_rgb555(pic_bytes):
     return bytes(out)
 
 
+def cover_indexed(pic_bytes, w, h, ncolors):
+    """(palette [ncolors] big-endian RGB555, w*h indices) for the Saturn UI.
+    w:h is chosen so the picture is square on screen (pixels are 0.86:1)."""
+    cmd = ['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-vf', f'scale={w}:{h}:flags=area',
+           '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']
+    raw = subprocess.run(cmd, input=pic_bytes, capture_output=True, check=True).stdout
+    px = [tuple(raw[i:i + 3]) for i in range(0, len(raw), 3)]
+    cols = median_cut(px, ncolors)
+    cache = {}
+    idx = bytes(cache.setdefault(p, nearest(p, cols)) if p not in cache else cache[p] for p in px)
+    pal = [0x8000 | (b >> 3) << 10 | (g >> 3) << 5 | (r >> 3) for r, g, b in cols]
+    pal += [0x8000] * (ncolors - len(pal))
+    return struct.pack(f'>{ncolors}H', *pal) + idx
+
+
 def ms_to_frame(ms):
     return int(round(ms * RATE / 1000))
 
@@ -188,6 +205,7 @@ def main():
                          pool.submit(job_encode, f, 1, bool(args.preview)),
                          pool.submit(job_analyse, f)))
         tracks, report = [], []
+        thumbs = {}
         for n, (f, (fl, fr, fa)) in enumerate(zip(files, futs)):
             base = f'T{n:03d}'
             meta, tk, tag = read_metadata(f, overrides)
@@ -221,6 +239,8 @@ def main():
                 pic = next((p for p in tag.apic if p[1] == 3), tag.apic[0])[2]
             if pic:
                 (tdir / f'{base}.CVR').write_bytes(cover_rgb555(pic))
+                (tdir / f'{base}.CVP').write_bytes(cover_indexed(pic, 64, 56, 128))
+                thumbs[n] = cover_indexed(pic, 14, 12, 8)
                 flags |= dbformat.F_HAS_COVER
 
             # tempo, grid, key, gain, cues
@@ -277,6 +297,9 @@ def main():
                   f'{len(adp) / 1e6:.1f} MB')
 
     (tdir / 'TRACKS.DB').write_bytes(dbformat.pack_db(tracks, RATE))
+    # Browser thumbnails, 192 bytes per track: 8-colour palette, 14x12 indices, padding
+    (tdir / 'THUMBS.BIN').write_bytes(b''.join(
+        thumbs.get(i, b'').ljust(192, b'\0') for i in range(len(tracks))))
     manifest = [{k: v for k, v in t.items()} for t in tracks]
     (args.out / 'tracks.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False), 'utf-8')
 
