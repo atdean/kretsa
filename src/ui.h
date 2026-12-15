@@ -26,6 +26,8 @@ enum ui_action {
         UI_LATER,                       /* not implemented: name says what */
         UI_FOCUS, UI_PLAY, UI_CUE, UI_CUE_PLAY, UI_SYNC, UI_MASTER,
         UI_HOTCUE,                      /* arg = 0-7 */
+        UI_LOOP_IN, UI_LOOP_OUT,
+        UI_LOOP,                        /* arg = length in half beats */
         UI_SEEK, UI_TEMPO, UI_VOLUME, UI_XFADE,
         UI_KNOB,                        /* arg = enum ui_knob */
         UI_KILL,                        /* arg = UI_HI .. UI_LOW */

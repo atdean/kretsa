@@ -221,6 +221,79 @@ static void sync_update(void)
                 }
         }
 }
+/* ------------------------------------------------------------------ loops
+ * Ends snap to the beatgrid, so a loop keeps time with the other deck. */
+static uint32_t loop_in_at[2];
+
+static void __unused loop_go(uint8_t i, uint32_t start, uint32_t end)
+{
+        if (!deck_loop_set(decks[i], start, end)) {
+                notify("No room for that loop: up to 33 seconds, inside the track");
+        }
+}
+
+/* Loop buttons: this many half beats from the nearest beat. While a loop runs
+ * they change its length; the one that is lit ends it. */
+static void __unused loop_beats(uint8_t i, uint32_t half_beats)
+{
+        deck_t *d = decks[i];
+        const uint32_t len = deck_half_beats(d, half_beats);
+
+        if (len == 0) {
+                notify("This track's tempo isn't known: use IN and OUT");
+        } else if (d->loop.on && deck_loop_half_beats(d) == half_beats) {
+                deck_loop_off(d);
+        } else {
+                const uint32_t start = d->loop.on ? d->loop.start : deck_nearest_beat(d, deck_position(d));
+                loop_go(i, start, start + len);
+        }
+}
+
+static void __unused loop_in(uint8_t i)
+{
+        deck_t *d = decks[i];
+
+        deck_loop_off(d);
+        loop_in_at[i] = deck_nearest_beat(d, deck_position(d));
+        deck_loop_hold(d, loop_in_at[i]);
+        notify("The loop starts here. Click OUT to close it");
+}
+
+static void __unused loop_out(uint8_t i)
+{
+        deck_t *d = decks[i];
+
+        if (d->loop.on) {
+                deck_loop_off(d);
+        } else if (!deck_held(d)) {
+                notify("Click IN first, then OUT up to 33 seconds later");
+        } else {
+                const uint32_t start = loop_in_at[i], pos = deck_position(d), beat = deck_half_beats(d, 2);
+                uint32_t end = deck_nearest_beat(d, pos);
+                if (pos + beat < start) {
+                        notify("The deck is before the loop's start: click IN again");
+                        return;
+                }
+                if (end < start + DECK_LOOP_MIN) end = start + (beat != 0 ? beat : DECK_LOOP_MIN);
+                loop_go(i, start, end);
+        }
+}
+
+/* Jump to a hot cue; a stored loop starts looping. */
+static bool __unused hotcue(uint8_t i, int8_t n)
+{
+        deck_t *d = decks[i];
+
+        for (uint32_t k = 0; k < d->track->cue_count; k++) {
+                const trackdb_cue_t *q = &d->track->cues[k];
+                if (q->hotcue != n) continue;
+                if (d->playing) deck_start(d, q->start_frame, beat_ref(i));
+                else deck_seek(d, q->start_frame);
+                if (q->type == CUE_TYPE_LOOP) loop_go(i, q->start_frame, q->start_frame + q->length_frames);
+                return true;
+        }
+        return false;
+}
 /* ------------------------------------------------------------------ loading
  * In the background: the old track plays on until the new one's first seconds
  * are in, then the deck switches over. Waveform and cover follow. */
@@ -314,11 +387,30 @@ static void load_update(void)
  *   then all B. Timings in the status bar.
  * KRETSA_SELFTEST=5, EQ: A plays T000 from 1:00; every 4 s the next setting in
  *   eq_script. tools/verify_eq.py compares with the simulated filters.
+ * KRETSA_SELFTEST=6, loops: see loop_script; tools/verify_loops.py checks it.
  * KRETSA_SELFTEST=3 scripts button presses instead: see pad_script().      */
 #if KRETSA_SELFTEST == 5
 static const int8_t eq_script[][4] = {     /* low, mid, hi, filter */
         { 0, 0, 0, 0 }, { -64, 0, 0, 0 }, { 0, -64, 0, 0 }, { 0, 0, -64, 0 }, { 32, -20, 10, 0 },
         { 0, 0, 0, -16 }, { 0, 0, 0, -40 }, { 0, 0, 0, 20 }, { 0, 0, 0, 44 }, { 0, 0, 0, 0 }
+};
+#endif
+
+#if KRETSA_SELFTEST == 6
+/* A plays T000 from 1:00, alone; at 36 s B (T001, from 1:00) syncs to it and is
+ * the one heard. Actions: n > 0 = loop button n (half beats), or: */
+enum { T_IN = -1, T_OUT = -2, T_B = -3, T_HEAR = -4, T_CUE = -5 };
+static const struct { uint8_t at, deck; int8_t act; } loop_script[] = {
+        { 4, 0, 8 },            /* 4 beats ... */
+        { 10, 0, 1 },           /* ... cut to a half ... */
+        { 13, 0, 16 },          /* ... grown to 8 ... */
+        { 21, 0, 16 },          /* ... and ended */
+        { 24, 0, T_IN }, { 27, 0, T_OUT }, { 33, 0, T_OUT },
+        { 36, 1, T_B },
+        { 40, 1, 8 }, { 47, 1, 1 }, { 52, 1, 1 },
+        /* long ones, both decks at once: is it all still in the cart? */
+        { 57, 1, 64 }, { 58, 0, T_HEAR }, { 58, 0, T_IN }, { 83, 0, T_OUT },
+        { 120, 1, T_HEAR }, { 140, 1, T_CUE }   /* ... and one the cart doesn't hold yet */
 };
 #endif
 
@@ -344,6 +436,20 @@ static void selftest(void)
                 ui.knob[0][UI_HI] = e[2];
                 ui.knob[0][UI_FILTER] = e[3];
                 knobs_set(0);
+        }
+#elif KRETSA_SELFTEST == 6
+        if (step < sizeof(loop_script) / sizeof(loop_script[0]) && t >= 60U * loop_script[step].at) {
+                const uint8_t i = loop_script[step].deck;
+                const int8_t act = loop_script[step++].act;
+                if (act == T_IN) loop_in(i);
+                else if (act == T_OUT) loop_out(i);
+                else if (act == T_HEAR) xfade_set(i ? XFADE_MAX : 0);
+                else if (act == T_CUE) hotcue(i, 4);
+                else if (act == T_B) {
+                        sync_on(1);
+                        deck_start(&deck_b, 44100 * 60, &deck_a);
+                        xfade_set(XFADE_MAX);
+                } else loop_beats(i, (uint32_t)act);
         }
 #elif KRETSA_SELFTEST == 4
         if (t >= 60U * (4 + 6 * step) && step < 10) {
@@ -403,6 +509,7 @@ static void pad_script(void)
                 { 1320, 1323, B_C, 294, 99 },           /* A's HI: move it ... */
                 { 1323, 1340, B_C | B_UP, 0, 0 },
                 { 1360, 1363, B_C, 294, 99 }, { 1372, 1375, B_C, 294, 99 },  /* ... and double-click: centred */
+                { 1440, 1443, B_C, 200, 265 },        /* A: loop 4 beats */
         };
         uint16_t now = 0;
         for (uint32_t i = 0; i < sizeof(script) / sizeof(script[0]); i++) {
@@ -471,7 +578,8 @@ static void click(const ui_control_t *c)
         deck_t *d = decks[c->deck];
 
         if (loading(c->deck) && (c->action == UI_PLAY || c->action == UI_CUE || c->action == UI_CUE_PLAY ||
-            c->action == UI_SYNC || c->action == UI_MASTER || c->action == UI_HOTCUE || c->action == UI_SEEK)) {
+            c->action == UI_SYNC || c->action == UI_MASTER || c->action == UI_HOTCUE || c->action == UI_SEEK ||
+            c->action == UI_LOOP_IN || c->action == UI_LOOP_OUT || c->action == UI_LOOP)) {
                 return;                            /* about to change tracks anyway */
         }
         switch (c->action) {
@@ -496,15 +604,16 @@ static void click(const ui_control_t *c)
                 else ui.master = c->deck;
                 break;
         case UI_HOTCUE:
-                for (uint32_t i = 0; i < d->track->cue_count; i++) {
-                        if (d->track->cues[i].hotcue == c->arg) {
-                                const uint32_t at = d->track->cues[i].start_frame;
-                                if (d->playing) deck_start(d, at, beat_ref(c->deck));
-                                else deck_seek(d, at);
-                                return;
-                        }
-                }
-                notify("Nothing stored on hot cue %u", c->arg + 1);
+                if (!hotcue(c->deck, c->arg)) notify("Nothing stored on hot cue %u", c->arg + 1);
+                break;
+        case UI_LOOP_IN:
+                loop_in(c->deck);
+                break;
+        case UI_LOOP_OUT:
+                loop_out(c->deck);
+                break;
+        case UI_LOOP:
+                loop_beats(c->deck, c->arg);
                 break;
         case UI_SEEK: {
                 int32_t px = click_x - (c->x + 1);
@@ -723,7 +832,7 @@ int main(void)
         deck_play(&deck_a);
         deck_play(&deck_b);
 #elif defined(SCRIPTED)
-        if (KRETSA_SELFTEST == 5) {
+        if (KRETSA_SELFTEST == 5 || KRETSA_SELFTEST == 6) {
                 deck_seek(&deck_a, 44100 * 60);
                 xfade_set(0);
         }

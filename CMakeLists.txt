@@ -73,7 +73,7 @@ if(KRETSA_BENCH)
 endif()
 if(KRETSA_SELFTEST)
     target_compile_definitions(kretsa PRIVATE KRETSA_SELFTEST=${KRETSA_SELFTEST})
-    if(KRETSA_SELFTEST MATCHES "^[124]$")   # these compare exact samples: bypass the EQ
+    if(KRETSA_SELFTEST MATCHES "^[1246]$")   # these compare exact samples: bypass the EQ
         target_compile_definitions(kretsa PRIVATE DECK_DIRECT)
     endif()
 endif()

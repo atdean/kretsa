@@ -112,5 +112,11 @@ Scroll registers are written first thing in the VBlank handler (`ui_vblank`),
 never through libyaul's `vdp2_sync`: it copies all registers after the decks'
 work, mid-picture, which restarts the scrolling layers half way down.
 
-Not on screen for real yet: headphone cue, FX, loop buttons,
+Loops happen in the decoder: at the loop's end it restores the ADPCM state it
+had at the start, so joins are exact and need no CD. It works up to 370 ms ahead
+of the sound, so a change that makes decoded audio wrong re-decodes into the
+idle bank and swaps at the frame the deck will have reached. The cart keeps the
+last 2.2 s played, and everything from a loop's start (or a pending IN) on.
+
+Not on screen for real yet: headphone cue, FX,
  playlists, search, SD card, CRT mode. They are drawn unlit.

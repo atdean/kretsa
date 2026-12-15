@@ -45,6 +45,15 @@ LED_X = [348, 392, 434]
 METER_X = 530
 
 
+def loop_buttons():
+    """(label, x from the deck's left edge, width)"""
+    out, dx = [], 93
+    for s in ['IN', 'OUT', '1/2', '1', '2', '4', '8', '16', '32']:
+        out.append((s, dx, fonts.width(fonts.CAPS, s) + 6))
+        dx += out[-1][2] + 1
+    return out
+
+
 def deck(x):
     y0, w = m.DECK_Y, m.DECK_W
     m.plate(x, y0, w, m.DECK_H)
@@ -66,11 +75,8 @@ def deck(x):
     by = y0 + 200
     m.button(x + 4, by, 24, 18, 'CUE', 'dark')
     m.button(x + 4, by + 21, 24, 18, 'CUP', 'dark')
-    bx = x + 93
-    for s in ['IN', 'OUT', '1/2', '1', '2', '4', '8', '16', '32']:
-        bw = fonts.width(fonts.CAPS, s) + 6
-        m.button(bx, by + 21, bw, 18, s, 'dark')
-        bx += bw + 1
+    for s, dx, bw in loop_buttons():
+        m.button(x + dx, by + 21, bw, 18, s, 'dark')
     label(x + 242, y0 + 194, '±8', 'tdim', center_w=14)
     label(x + 242, y0 + 204, '%', 'tdim', center_w=14)
 
@@ -103,11 +109,6 @@ def mixer(x, w=140):
 def later_controls():
     out = []
     for x in (XA, XB):
-        bx, by = x + 93, m.DECK_Y + 221
-        for s in ['IN', 'OUT', '1/2', '1', '2', '4', '8', '16', '32']:
-            bw = fonts.width(fonts.CAPS, s) + 6
-            out.append(('Loops', bx, by, bw, 18))
-            bx += bw + 1
         for i in range(3):
             out.append(('Effects', x + 104 + i * 46 - 11, m.FX_Y + 4, 22, 24))
         out.append(('Effects', x + 232, m.FX_Y + 7, 25, 18))
@@ -246,6 +247,8 @@ def main():
     h += [f'#define {k} {v}' for k, v in defs.items()]
     h.append(f'static const uint16_t ui_led_x[{len(LED_X)}] = {{ ' + ', '.join(map(str, LED_X)) + ' };')
     h.append(f'static const uint16_t ui_list_col[{len(xs)}] = {{ ' + ', '.join(map(str, xs)) + ' };')
+    h.append('static const struct { const char *name; uint8_t x, w; } ui_loop_button[9] = { '
+             + ', '.join(f'{{ "{s}", {dx}, {bw} }}' for s, dx, bw in loop_buttons()) + ' };')
     later = later_controls()
     h += ['', '/* Drawn on the panels, not implemented yet */',
           f'static const struct {{ const char *name; int16_t x, y, w, h; }} ui_later[{len(later)}] = {{']

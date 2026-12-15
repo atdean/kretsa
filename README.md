@@ -21,6 +21,7 @@ cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md
 | `tools/check_grids.py` | Compares the beatgrids with the kicks in the music |
 | `tools/dsp/eq.py` | The mixer's EQ and filter: DSP assembler, simulator and tables |
 | `tools/verify_eq.py` | Checks a recording of the EQ self-test against the simulation |
+| `tools/verify_loops.py` | Checks a recording of the loop self-test, joins included |
 | `tools/verify_loading.py` | Checks a recording of the loading self-test for gaps and damage |
 | `tools/verify_playback.py` | Checks a Mednafen recording of the self-test build against the track |
 | `tools/mockup/` | UI drawing code: mockup renderer, and `build_ui.py`, which generates the Saturn's panels, palette and fonts at build time |
@@ -73,7 +74,12 @@ from it), SYNC, MST (which deck leads), hot cues, the overview strip (jump
 anywhere), tempo, channel faders, crossfader, and the mixer's knobs: drag up or
 down, double-click to centre. GAIN is ±12 dB; HI, MID and LOW go from silent to
 +6 dB, and clicking their names kills the band; FLT is a low-pass to the left
-and a high-pass to the right. Click a track to select it, click
+and a high-pass to the right.
+
+Loops: 1/2 to 32 loop that many beats from the nearest beat; another length
+changes the running loop, the lit one ends it. Or click IN, then OUT; OUT again
+ends it. Ends snap to the beatgrid. Hot cues that hold a loop (green) start it.
+Jumping out of a loop ends it. The longest loop is 33 seconds. Click a track to select it, click
 again to load it on the active deck.
 
 **Beat sync** matches the tempo, starts and jumps on the other deck's beat, and
@@ -99,7 +105,8 @@ Self-test builds play a fixed script; record them in Mednafen and compare with
 a reference decode. 1 = one deck (pitch, seek, pause), 2 = two decks
 (crossfader, mix, beat sync: how many ms the beats are apart). 4 = loading tracks
 on B while both play (check it with `tools/verify_loading.py`), timings in the
-status bar. 5 = EQ and filter (`tools/verify_eq.py`). 1, 2 and 4 bypass the EQ so
+status bar. 5 = EQ and filter (`tools/verify_eq.py`), 6 = loops (`tools/verify_loops.py`,
+3 minutes of recording). 1, 2, 4 and 6 bypass the EQ so
 that samples can be compared exactly. 3 presses buttons on a schedule; check its end state
 by eye (see `pad_script()` in `src/main.c`).
 

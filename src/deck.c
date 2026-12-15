@@ -345,6 +345,34 @@ static void decode(deck_t *d, int16_t *l, int16_t *r, uint32_t n)
         }
 }
 
+/* Point the decoder at an exact frame that is in the cart. */
+static void decoder_at(deck_t *d, uint32_t frame)
+{
+        d->decode_block = frame / FRAMES_PER_BLOCK;
+        d->in_block = 0;
+        d->frame = d->decode_block * FRAMES_PER_BLOCK;
+        decode(d, NULL, NULL, frame - d->frame);
+}
+
+/* At the loop's end: back to its start. ADPCM can only be entered at a block's
+ * beginning, so the first time decodes up to the start and keeps the state. */
+static void loop_back(deck_t *d)
+{
+        if (d->loop.saved) {
+                d->decode_block = d->loop.start / FRAMES_PER_BLOCK;
+                d->frame = d->loop.start;
+                d->in_block = d->loop.in_block;
+                d->lp = d->loop.lp; d->rp = d->loop.rp;
+                d->li = d->loop.li; d->ri = d->loop.ri;
+                return;
+        }
+        decoder_at(d, d->loop.start);
+        d->loop.in_block = d->in_block;
+        d->loop.lp = d->lp; d->loop.rp = d->rp;
+        d->loop.li = d->li; d->loop.ri = d->ri;
+        d->loop.saved = true;
+}
+
 static void fill_segment(deck_t *d, uint8_t seg)
 {
         /* One staging buffer per ring segment: a transfer still in flight
@@ -355,8 +383,20 @@ static void fill_segment(deck_t *d, uint8_t seg)
         const uint32_t ram_l = d->ram[d->bank][0], ram_r = d->ram[d->bank][1];
 
         const uint16_t t0 = cpu_frt_count_get();
-        d->seg_frame[seg] = d->frame;
-        decode(d, l, r, DECK_SEG_SAMPLES);
+        d->seg_wrap[seg] = false;
+        for (uint32_t done = 0; done < DECK_SEG_SAMPLES; ) {
+                uint32_t n = DECK_SEG_SAMPLES - done;
+                if (d->loop.on) {
+                        if (d->frame == d->loop.end) {
+                                loop_back(d);
+                                d->seg_wrap[seg] = true;
+                        }
+                        if (d->frame < d->loop.end && n > d->loop.end - d->frame) n = d->loop.end - d->frame;
+                }
+                if (done == 0) d->seg_frame[seg] = d->frame;
+                decode(d, l + done, r + done, n);
+                done += n;
+        }
         const uint16_t ticks = (uint16_t)(cpu_frt_count_get() - t0);
 
         dma_push(ram_l + at, l, DECK_SEG_SAMPLES * sizeof(int16_t));
@@ -376,6 +416,7 @@ void deck_init(deck_t *d, uint8_t first_slot, uint32_t ram_offset, uint8_t *cart
 {
         memset(d, 0, sizeof(*d));
         d->cart = cart;
+        d->hold_block = DECK_NO_HOLD;
         /* 64 KB of high work RAM (SCU DMA can't read low work RAM) */
         d->stage = memalign(16, DECK_SEGS * sizeof(*d->stage));
         assert(d->stage != NULL);
@@ -424,10 +465,20 @@ deck_cd_stats_t deck_cd_stats;
 #define FILES_MAX 4
 static cd_file_t *cd_files[FILES_MAX];     /* waiting, oldest first; NULL = end */
 
+bool deck_held(const deck_t *d)
+{
+        const uint32_t h = d->hold_block;
+        return h != DECK_NO_HOLD && d->decode_block < h + DECK_LOOP_BLOCKS;
+}
+
 static uint32_t stream_span(const deck_t *d, uint32_t max)
 {
         const uint32_t fb = d->fill_block;
-        const uint32_t limit = d->decode_block + DECK_CART_BLOCKS - 1; /* keep the block in use */
+        /* Keep what was just played (a loop may start there), and all of a loop */
+        uint32_t keep = d->decode_block > DECK_KEEP_BLOCKS ? d->decode_block - DECK_KEEP_BLOCKS : 0;
+        if (d->loop.on && d->loop.start / FRAMES_PER_BLOCK < keep) keep = d->loop.start / FRAMES_PER_BLOCK;
+        if (deck_held(d) && d->hold_block < keep) keep = d->hold_block;
+        const uint32_t limit = keep + DECK_CART_BLOCKS - 1;
         if (d->track == NULL || d->next.track != NULL || fb >= d->blocks || fb >= limit) {
                 return 0;                  /* (a deck being loaded needs no more of the old track) */
         }
@@ -646,8 +697,13 @@ void decks_service(deck_t *const decks[], uint32_t count)
                         launch(decks[i]);
                 } else if (decks[i]->playing) {
                         const uint32_t f = decks[i]->pos_frac + decks[i]->pos_inc;
+                        const uint32_t from = decks[i]->pos;
+                        uint32_t to = from + (f >> 16);
+                        if (decks[i]->loop.on && from < decks[i]->loop.end && to >= decks[i]->loop.end) {
+                                to -= decks[i]->loop.end - decks[i]->loop.start;
+                        }
                         decks[i]->pos_frac = f & 0xFFFF;
-                        decks[i]->pos += f >> 16;
+                        decks[i]->pos = to;
                 }
         }
         if (d->feeding && deck_vblanks - d->start_vblank >= 2) {
@@ -656,9 +712,18 @@ void decks_service(deck_t *const decks[], uint32_t count)
                         /* It entered this segment within the last two VBlanks:
                          * hold the running clock to that. */
                         const uint32_t lo = d->seg_frame[seg];
-                        const uint32_t hi = lo + (d->pos_inc >> 15) + 64;
-                        if (d->pos < lo) d->pos = lo;
-                        if (d->pos > hi) d->pos = hi;
+                        const int32_t most = (int32_t)(d->pos_inc >> 15) + 64;
+                        int32_t in = (int32_t)(d->pos - lo);
+                        if (d->loop.on) {          /* one of them may have wrapped */
+                                const int32_t len = (int32_t)(d->loop.end - d->loop.start);
+                                if (in > len / 2) in -= len;
+                                else if (in < -len / 2) in += len;
+                        }
+                        if (in < 0 || in > most) {
+                                uint32_t p = lo + (uint32_t)(in < 0 ? 0 : most);
+                                if (d->loop.on && lo < d->loop.end && p >= d->loop.end) p -= d->loop.end - d->loop.start;
+                                d->pos = p;
+                        }
                         d->play_seg = seg;
                 }
                 deck_service(d);
@@ -687,6 +752,7 @@ static void deck_service(deck_t *d)
  * the idle bank while the other one plays on; the VBlank handler then swaps
  * them with a single key-on at the chosen VBlank. No gap, and no waiting. */
 
+#define FETCH_LEAD    26460                /* 0.6 s */
 #define LAUNCH_LEAD   6                    /* VBlanks to allow for decoding and copying three segments */
 
 static void silence(deck_t *d)
@@ -696,34 +762,32 @@ static void silence(deck_t *d)
         slots_off(d);
 }
 
+/* The first block that is, and stays, in the cart */
+static uint32_t oldest_block(const deck_t *d)
+{
+        const bool reading = cd_job.busy && cd_job.kind == JOB_STREAM && cd_job.deck == d;
+        const uint32_t end = d->fill_block + (reading ? cd_job.left : 0); /* a running read will overwrite up to here */
+        const uint32_t oldest = (end >= DECK_CART_BLOCKS) ? end - DECK_CART_BLOCKS + 1 : 0;
+        return oldest > d->floor_block ? oldest : d->floor_block;
+}
+
 /* Is there enough of the track around this frame in the cart to start there? */
 static bool in_cart(const deck_t *d, uint32_t frame)
 {
         const uint32_t block = frame / FRAMES_PER_BLOCK;
-        const bool reading = cd_job.busy && cd_job.kind == JOB_STREAM && cd_job.deck == d;
-        const uint32_t end = d->fill_block + (reading ? cd_job.left : 0); /* a running read will overwrite up to here */
-        uint32_t oldest = (end >= DECK_CART_BLOCKS) ? end - DECK_CART_BLOCKS + 1 : 0;
-        if (oldest < d->floor_block) oldest = d->floor_block;
         uint32_t need = block + DECK_START_BLOCKS;
         if (need > d->blocks) need = d->blocks;
-        return block >= oldest && need <= d->fill_block;
+        return block >= oldest_block(d) && need <= d->fill_block;
 }
 
 /* Blocking CD read: empty the cart ring and refill it from this frame on. */
 static void fetch(deck_t *d, uint32_t frame)
 {
         cd_job_cancel();                   /* before fill_block moves: finishing sets it */
+        d->loop.on = false;                /* its audio goes too */
+        d->hold_block = DECK_NO_HOLD;
         d->fill_block = d->decode_block = d->floor_block = frame / FRAMES_PER_BLOCK;
         deck_stream(d, DECK_FETCH_BLOCKS);
-}
-
-/* Point the decoder at an exact frame that is in the cart. */
-static void decoder_at(deck_t *d, uint32_t frame)
-{
-        d->decode_block = frame / FRAMES_PER_BLOCK;
-        d->in_block = 0;
-        d->frame = d->decode_block * FRAMES_PER_BLOCK;
-        decode(d, NULL, NULL, frame - d->frame);
 }
 
 /* Beats since the grid's start, 16.16: the low half is the phase. */
@@ -737,15 +801,68 @@ static bool has_grid(const deck_t *d)
         return d->track != NULL && (d->track->flags & TRACK_F_TRAKTOR_GRID) && d->track->bpm_16_16 != 0;
 }
 
+uint32_t deck_half_beats(const deck_t *d, uint32_t n)
+{
+        if (d->track == NULL || d->track->bpm_16_16 == 0) return 0;
+        const uint32_t bpm = d->track->bpm_16_16;
+        return (uint32_t)((((uint64_t)n * 30 * 44100 << 16) + bpm / 2) / bpm);
+}
+
+uint32_t deck_nearest_beat(const deck_t *d, uint32_t frame)
+{
+        if (!has_grid(d)) return frame;
+        const int64_t beat = (beats_at(d, frame) + 0x8000) >> 16;
+        const int64_t bpm = d->track->bpm_16_16;
+        for (int64_t n = beat; ; n++) {            /* (the first beat may be before the track) */
+                const int64_t at = d->track->grid_frame + ((n * 60 * 44100) << 16) / bpm;
+                if (at >= 0) return (uint32_t)at;
+        }
+}
+
+uint32_t deck_loop_half_beats(const deck_t *d)
+{
+        const uint32_t half = deck_half_beats(d, 1);
+        if (!d->loop.on || half == 0) return 0;
+        const uint32_t len = d->loop.end - d->loop.start;
+        const uint32_t n = (len + half / 2) / half;
+        const int32_t off = (int32_t)(len - deck_half_beats(d, n));
+        return (off < 64 && off > -64) ? n : 0;
+}
+
+/* How finely the beat is known with this deck's loop: 1 = whole beats; 2 = its
+ * loop turns on a half beat, so only to the half; 0 = the loop isn't in beats. */
+static uint32_t beat_parts(const deck_t *d)
+{
+        if (!d->loop.on) return 1;
+        const uint32_t n = deck_loop_half_beats(d);
+        return n == 0 ? 0 : (n & 1) ? 2 : 1;
+}
+
 /* Frames from `frame` to the nearest point on d's grid with the same beat
  * phase as ref has at ref_pos. Within half a beat either way. */
 static int32_t beat_offset(const deck_t *d, int64_t frame, const deck_t *ref, int64_t ref_pos)
 {
-        const int16_t phase = (int16_t)(uint16_t)(beats_at(ref, ref_pos) - beats_at(d, frame));
+        int32_t phase = (int16_t)(uint16_t)(beats_at(ref, ref_pos) - beats_at(d, frame));
+        if (beat_parts(d) == 2 || beat_parts(ref) == 2) phase = (int16_t)(uint16_t)(phase * 2) / 2;
         return (int32_t)((int64_t)phase * (60 * 44100) / d->track->bpm_16_16);
 }
 
-void deck_start(deck_t *d, uint32_t frame, const deck_t *ref)
+/* A frame past the loop's end, moved back by whole loops */
+static uint32_t loop_fold(const deck_t *d, uint32_t frame)
+{
+        if (!d->loop.on || frame < d->loop.end) return frame;
+        return d->loop.start + (frame - d->loop.start) % (d->loop.end - d->loop.start);
+}
+
+/* A jump out of the loop ends it. Just before it is fine: it plays into it. */
+static void loop_check(deck_t *d, uint32_t frame)
+{
+        if (frame + 44100 / 2 < d->loop.start || frame >= d->loop.end) d->loop.on = false;
+}
+
+/* With join, `frame` is ignored: carry on exactly where the deck will be by
+ * then, to replace audio that was decoded before a loop changed. */
+static void start_at(deck_t *d, uint32_t frame, const deck_t *ref, bool join)
 {
         if (d->track == NULL) {
                 return;
@@ -754,6 +871,7 @@ void deck_start(deck_t *d, uint32_t frame, const deck_t *ref)
         if (ref != NULL && (!ref->playing || !has_grid(ref) || !has_grid(d))) ref = NULL;
 
         while (d->launch_set) { }          /* one at a time */
+        if (!join) loop_check(d, frame);
         cd_lock++;
         d->feeding = false;                /* the old bank has over 180 ms left */
 
@@ -772,11 +890,23 @@ void deck_start(deck_t *d, uint32_t frame, const deck_t *ref)
                         if (to < 0) to += (int32_t)(((uint64_t)(60 * 44100) << 16) / d->track->bpm_16_16);
                         f = (uint32_t)to;
                         if (f >= d->frames) f = frame;
+                        f = loop_fold(d, f);
+                } else if (join) {
+                        const uint8_t mask = cpu_intc_mask_get();
+                        cpu_intc_mask_set(15);
+                        at = deck_vblanks + LAUNCH_LEAD;
+                        f = d->pos + ((d->pos_frac + d->pos_inc * LAUNCH_LEAD) >> 16);
+                        cpu_intc_mask_set(mask);
+                        f = loop_fold(d, f);
+                        if (f >= d->frames) f = d->frames - 1;
                 }
                 if (in_cart(d, f)) break;
                 silence(d);                /* this takes longer than the old bank lasts */
-                /* from a beat earlier: the target moves while we read */
-                fetch(d, (ref != NULL && f > 44100) ? f - 44100 : f);
+                /* From a beat earlier: with ref, the target moves while we read;
+                 * and the beat before may be where a loop is wanted. */
+                const uint32_t lead = ref != NULL ? 44100 : FETCH_LEAD;
+                fetch(d, f > lead ? f - lead : 0);
+                if (join) frame = f, join = false;
         }
         decoder_at(d, f);
         dma_drain();                       /* nothing in flight for the old bank */
@@ -792,10 +922,15 @@ void deck_start(deck_t *d, uint32_t frame, const deck_t *ref)
 
         const uint8_t mask = cpu_intc_mask_get();
         cpu_intc_mask_set(15);
-        d->launch_at = (ref != NULL && (int32_t)(at - deck_vblanks) > 0) ? at : deck_vblanks + 1;
+        d->launch_at = ((ref != NULL || join) && (int32_t)(at - deck_vblanks) > 0) ? at : deck_vblanks + 1;
         d->launch_frame = f;
         d->launch_set = true;
         cpu_intc_mask_set(mask);
+}
+
+void deck_start(deck_t *d, uint32_t frame, const deck_t *ref)
+{
+        start_at(d, frame, ref, false);
 }
 
 /* VBlank handler, first thing: make a prepared bank the one that plays. */
@@ -840,8 +975,9 @@ void deck_seek(deck_t *d, uint32_t frame)
                 return;
         }
         if (frame >= d->frames) frame = d->frames ? d->frames - 1 : 0;
+        loop_check(d, frame);
         cd_lock++;
-        if (!in_cart(d, frame)) fetch(d, frame);
+        if (!in_cart(d, frame)) fetch(d, frame > FETCH_LEAD ? frame - FETCH_LEAD : 0);
         decoder_at(d, frame);
         d->pos = frame;
         d->pos_frac = 0;
@@ -858,6 +994,66 @@ void deck_pause(deck_t *d)
         }
 }
 
+/* ------------------------------------------------------------------ loops
+ * The decoder does the looping (fill_segment), so it is exact and needs no CD.
+ * But it works up to 370 ms ahead of what is heard: when a loop is set, changed
+ * or ended and what is already decoded is no longer right, the deck carries on
+ * in its other bank from the frame it will have reached. */
+
+/* Interrupts masked: has the decoder already gone back to a loop's start? */
+static bool wrapped(const deck_t *d)
+{
+        for (uint32_t s = 0; s < DECK_SEGS; s++) {
+                if (d->seg_wrap[s]) return true;
+        }
+        return false;
+}
+
+bool deck_loop_set(deck_t *d, uint32_t start, uint32_t end)
+{
+        if (d->track == NULL || d->next.track != NULL || end > d->frames || end < start + DECK_LOOP_MIN ||
+            end - start > DECK_LOOP_BLOCKS * FRAMES_PER_BLOCK) {
+                return false;
+        }
+        settle(d);
+        const uint8_t mask = cpu_intc_mask_get();
+        cpu_intc_mask_set(15);
+        if (start / FRAMES_PER_BLOCK < oldest_block(d)) {
+                cpu_intc_mask_set(mask);
+                return false;
+        }
+        const bool redo = wrapped(d) || d->frame > end || d->pos >= end;
+        d->loop.start = start;
+        d->loop.end = end;
+        d->loop.saved = false;
+        d->loop.on = true;
+        d->hold_block = DECK_NO_HOLD;
+        cpu_intc_mask_set(mask);
+
+        if (d->playing) {
+                if (redo) start_at(d, 0, NULL, true);
+        } else if (d->pos >= end) {
+                deck_seek(d, loop_fold(d, d->pos));
+        }
+        return true;
+}
+
+void deck_loop_off(deck_t *d)
+{
+        settle(d);
+        const uint8_t mask = cpu_intc_mask_get();
+        cpu_intc_mask_set(15);
+        const bool redo = d->loop.on && wrapped(d);
+        d->loop.on = false;
+        cpu_intc_mask_set(mask);
+        if (d->playing && redo) start_at(d, 0, NULL, true);
+}
+
+void deck_loop_hold(deck_t *d, uint32_t frame)
+{
+        d->hold_block = frame / FRAMES_PER_BLOCK;
+}
+
 /* ------------------------------------------------------------------ loading
  * The new track's first blocks go into the part of the cart ring the old one
  * has already played, so the old one can go on meanwhile. "origin" says where
@@ -871,7 +1067,9 @@ void deck_load_begin(deck_t *d, const trackdb_record_t *track, uint32_t fad)
             cd_job.deck->fill_block - cd_job.deck->decode_block > DECK_URGENT_BLOCKS)) {
                 cd_job_cancel();
         }
-        const uint32_t keep = d->decode_block > 16 ? d->decode_block - 16 : 0; /* what is in sound RAM, and some */
+        uint32_t keep = d->decode_block > 16 ? d->decode_block - 16 : 0; /* what is in sound RAM, and some */
+        if (d->loop.on && d->loop.start / FRAMES_PER_BLOCK < keep) keep = d->loop.start / FRAMES_PER_BLOCK;
+        d->hold_block = DECK_NO_HOLD;
         if (d->floor_block < keep) d->floor_block = keep;
         /* with a full ring, the space behind is also the far end ahead */
         if (d->fill_block > keep + DECK_CART_BLOCKS - DECK_FETCH_BLOCKS) {
@@ -897,6 +1095,8 @@ void deck_load_commit(deck_t *d)
         if (cd_job.busy && cd_job.deck == d) cd_job_cancel();
         d->feeding = false;                /* the old track's last 180 ms are in sound RAM */
         d->swapping = true;
+        d->loop.on = false;
+        d->hold_block = DECK_NO_HOLD;
         d->track = d->next.track;
         d->fad = d->next.fad;
         d->origin = d->next.origin;
@@ -1005,7 +1205,8 @@ bool deck_can_align(const deck_t *d, const deck_t *master)
 
 int32_t deck_beat_error(const deck_t *d, const deck_t *master)
 {
-        if (!d->playing || !master->playing || d->launch_set || master->launch_set || !deck_can_align(d, master)) {
+        if (!d->playing || !master->playing || d->launch_set || master->launch_set || !deck_can_align(d, master) ||
+            beat_parts(d) == 0 || beat_parts(master) == 0) {
                 return 0;
         }
         const uint8_t mask = cpu_intc_mask_get();
@@ -1038,7 +1239,7 @@ static void stream_service(deck_t *const decks[], uint32_t count)
                 }
         }
         deck_t *pick = NULL;
-        uint32_t least = DECK_CART_BLOCKS - DECK_READ_BLOCKS;  /* full enough: let it drain a bit */
+        uint32_t least = DECK_CART_BLOCKS - DECK_KEEP_BLOCKS - DECK_READ_BLOCKS;  /* full enough: let it drain a bit */
 
         for (uint32_t i = 0; i < count; i++) {
                 const uint32_t buffered = decks[i]->fill_block - decks[i]->decode_block;

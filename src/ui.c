@@ -320,6 +320,9 @@ typedef struct {
         char time[8], bpm[8], pitch[8];
         int16_t fader;
         int8_t playing, synced, master, focused, vu;
+        bool loop_on;                           /* as drawn */
+        uint32_t loop_start, loop_end;
+        int8_t loop_lit[9];
 } deck_ui_t;
 
 static deck_ui_t dui[2];
@@ -356,6 +359,10 @@ static void wave_strip(uint8_t deck, int32_t strip)
                                 bg = W_LOOPBG;
                         }
                 }
+                /* the running loop: green, with solid edges */
+                const int32_t ls = (int32_t)(u->loop_start / FRAMES_PER_COL), le = (int32_t)(u->loop_end / FRAMES_PER_COL);
+                const bool in_loop = u->loop_on && c >= ls && c < le;
+                if (in_loop) bg = W_LOOPBG;
                 if (u->fpb_x256 != 0 && c >= 0 && (uint32_t)f0 < t->frames) {
                         /* does a beat fall inside this column? */
                         const int32_t rel = f0 - t->grid_frame;
@@ -375,6 +382,11 @@ static void wave_strip(uint8_t deck, int32_t strip)
                         const uint8_t cc = (lo * 5 > lv * 4) ? W_DEEP : (lo * 20 > lv * 11) ? W_MID : W_BRIGHT;
                         memset(&col[i][WAVE_H / 2 - h], cc, 2 * h);
                         if (hl > 1) memset(&col[i][WAVE_H / 2 - hl], W_CORE, 2 * hl);
+                }
+                if (u->loop_on && (c == ls || c == le)) memset(col[i], W_LOOP, WAVE_H);
+                else if (in_loop) {
+                        memset(col[i], W_LOOP, 3);
+                        memset(&col[i][WAVE_H - 3], W_LOOP, 3);
                 }
         }
 
@@ -459,6 +471,13 @@ static void overview_draw(uint8_t deck, int32_t from, int32_t to)
                         s_rect(cx, 0, 1, 20, q->type == CUE_TYPE_GRID ? C_WHITE : C_BLUE);
                 }
         }
+        if (u->loop_on) {
+                const int32_t lx = (int32_t)((uint64_t)u->loop_start * WAVE_W / t->frames);
+                int32_t w = (int32_t)((uint64_t)u->loop_end * WAVE_W / t->frames) - lx;
+                if (w < 2) w = 2;
+                s_rect(lx - from, 0, w, 4, C_LOOP);
+                s_rect(lx - from, 16, w, 4, C_LOOP);
+        }
         const int32_t p = u->play_px - from;
         s_rect(p - 1, 0, 1, 20, C_RED);
         s_rect(p + 1, 0, 1, 20, C_RED);
@@ -478,6 +497,7 @@ void ui_deck_loaded(uint8_t deck)
         u->fader = -1;
         u->playing = u->synced = u->master = u->focused = -1;
         u->play_px = -10;
+        memset(u->loop_lit, -1, sizeof(u->loop_lit));
         s_begin(64, 56, C_CH0);
         s_show(deck_x[deck] + 5, UI_DECK_Y + 5);
 }
@@ -576,6 +596,26 @@ static uint32_t deck_draw(const ui_state_t *s, uint8_t i, uint32_t tick)
 
         if (d->track == NULL) return 0;
         if (u->track != d->track) deck_text(i, d->track);
+
+        /* loop buttons: IN waits for OUT in blue; a running loop is green */
+        const uint32_t half = deck_loop_half_beats(d);
+        for (uint32_t k = 0; k < 9; k++) {
+                const int8_t st = k < 2 ? (d->loop.on ? B_GREEN : k == 0 && deck_held(d) ? B_BLUE : B_DARK)
+                    : half == 1u << (k - 2) ? B_GREEN : B_DARK;
+                if (st != u->loop_lit[k]) {
+                        u->loop_lit[k] = st;
+                        button(x + ui_loop_button[k].x, y + 221, ui_loop_button[k].w, 18, ui_loop_button[k].name,
+                            (enum button_style)st);
+                }
+        }
+        if (u->loop_on != d->loop.on || (u->loop_on && (u->loop_start != d->loop.start || u->loop_end != d->loop.end))) {
+                u->loop_on = d->loop.on;
+                u->loop_start = d->loop.start;
+                u->loop_end = d->loop.end;
+                u->strip_lo = 1;                /* draw the waveforms again */
+                u->strip_hi = 0;
+                u->play_px = -10;
+        }
 
         const uint32_t pos = deck_position(d);
         wave_update(i, pos);
@@ -866,6 +906,10 @@ static void controls_init(void)
                 control(UI_SYNC, d, 0, x + 60, y + 200, 30, 18, NULL);
                 control(UI_MASTER, d, 0, x + 60, y + 221, 30, 18, NULL);
                 for (uint8_t i = 0; i < 8; i++) control(UI_HOTCUE, d, i, x + 93 + i * 18, y + 200, 17, 18, NULL);
+                for (uint8_t k = 0; k < 9; k++) {
+                        control(k == 0 ? UI_LOOP_IN : k == 1 ? UI_LOOP_OUT : UI_LOOP, d, k < 2 ? 0 : (uint8_t)(1 << (k - 2)),
+                            x + ui_loop_button[k].x, y + 221, ui_loop_button[k].w, 18, NULL);
+                }
                 control(UI_VOLUME, d, 0, UI_MIXER_X + (d ? 81 : 46), y + 20, 13, 150, NULL);
                 for (uint8_t k = 0; k < UI_KNOBS; k++) {
                         control(UI_KNOB, d, k, knob_x(d) - 11, knob_y(k) - 12, 23, 25, NULL);

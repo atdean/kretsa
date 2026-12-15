@@ -30,6 +30,9 @@
 #define DECK_READ_BLOCKS   64              /* background read: 128 KB, 3 s of audio, few seeks */
 #define CD_TIMEOUT_VBLANKS 90              /* 1.5 s without a sector: start the read again */
 #define CD_COPY_SECTORS    16              /* most sectors copied per main-loop pass */
+#define DECK_KEEP_BLOCKS   48              /* played blocks that stay in the cart: 2.2 s */
+#define DECK_LOOP_BLOCKS   720             /* longest loop: 33 s */
+#define DECK_LOOP_MIN      4096            /* shortest loop, in frames: 93 ms */
 #define DECK_START_BLOCKS  12              /* blocks that must be there to start (0.5 s) */
 #define DECK_FETCH_BLOCKS  40              /* blocking read after a cold seek: 80 KB, 1.8 s */
 #define DECK_RING_STRIDE   0x9000          /* sound RAM per ring: 32 KB, a guard sample, slack */
@@ -81,6 +84,19 @@ typedef struct deck {
         uint32_t launch_at, launch_frame;
         uint32_t seg_frame[DECK_SEGS];     /* first track frame in each segment */
 
+        /* Loop: the decoder goes from end - 1 straight to start. The cart keeps
+         * everything from start (or from hold_block) on. */
+        struct {
+                volatile bool on;
+                uint32_t start, end;
+                bool saved;                /* the decoder's state at start, once it has been there: */
+                uint16_t in_block;
+                int16_t lp, rp;
+                uint8_t li, ri;
+        } loop;
+        volatile uint32_t hold_block;      /* a loop may start here soon; DECK_NO_HOLD = none */
+        bool seg_wrap[DECK_SEGS];          /* the loop wraps inside this segment */
+
         /* the track being loaded, next to the one still playing */
         struct {
                 const trackdb_record_t *volatile track;   /* NULL = none */
@@ -95,6 +111,8 @@ typedef struct deck {
         uint8_t fader_tl;                  /* extra attenuation from the mixer, 0.375 dB steps */
         deck_stats_t stats;
 } deck_t;
+
+#define DECK_NO_HOLD       UINT32_MAX
 
 /* Level: TL = headroom + autogain + fader. 16 steps = 6 dB of headroom so two
  * decks at full level don't clip the SCSP mix. 255 = off. */
@@ -136,6 +154,22 @@ void deck_seek(deck_t *d, uint32_t frame); /* keeps playing if it was */
  * shift the point by up to half a beat so the two decks' beats coincide.
  * Returns once it is prepared; it happens up to a tenth of a second later. */
 void deck_start(deck_t *d, uint32_t frame, const deck_t *ref);
+/* Loop from start up to end; a deck already past the end moves back by whole
+ * loops, so it stays in time. Replaces any loop. False (nothing changes) if it
+ * is too short or long, or its start is no longer in the cart. Jumping out of
+ * a loop ends it. */
+bool deck_loop_set(deck_t *d, uint32_t start, uint32_t end);
+void deck_loop_off(deck_t *d);             /* plays on past the end */
+/* A loop is going to start at this frame: keep it in the cart. Lapses when the
+ * deck is further on than the longest loop. */
+void deck_loop_hold(deck_t *d, uint32_t frame);
+bool deck_held(const deck_t *d);
+/* The running loop's length in half beats; 0 = none, or not a whole number. */
+uint32_t deck_loop_half_beats(const deck_t *d);
+/* Nearest beat to a frame; the frame itself if the track has no beatgrid. */
+uint32_t deck_nearest_beat(const deck_t *d, uint32_t frame);
+/* Frames in this many half beats, 0 if the tempo isn't known. */
+uint32_t deck_half_beats(const deck_t *d, uint32_t n);
 void deck_pitch_set(deck_t *d, int16_t pitch_x100);
 /* Extra speed on top of the pitch, in 1/100 %: the platter nudge. */
 void deck_bend_set(deck_t *d, int16_t bend_x100);
