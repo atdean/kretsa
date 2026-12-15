@@ -19,6 +19,8 @@ cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md
 | `tools/build-and-run.ps1` | Builds in WSL and launches the result (CLion's Run button) |
 | `tools/run-mednafen.sh` | Launches a disc image in Mednafen with the 4 MB cart |
 | `tools/check_grids.py` | Compares the beatgrids with the kicks in the music |
+| `tools/dsp/eq.py` | The mixer's EQ and filter: DSP assembler, simulator and tables |
+| `tools/verify_eq.py` | Checks a recording of the EQ self-test against the simulation |
 | `tools/verify_loading.py` | Checks a recording of the loading self-test for gaps and damage |
 | `tools/verify_playback.py` | Checks a Mednafen recording of the self-test build against the track |
 | `tools/mockup/` | UI drawing code: mockup renderer, and `build_ui.py`, which generates the Saturn's panels, palette and fonts at build time |
@@ -68,7 +70,10 @@ Boots into the two-deck screen with tracks 1 and 2 loaded.
 
 With the cursor: play/pause in place, CUE (stop at the nearest cue), CUP (play
 from it), SYNC, MST (which deck leads), hot cues, the overview strip (jump
-anywhere), tempo, channel faders, crossfader. Click a track to select it, click
+anywhere), tempo, channel faders, crossfader, and the mixer's knobs: drag up or
+down, double-click to centre. GAIN is ±12 dB; HI, MID and LOW go from silent to
++6 dB, and clicking their names kills the band; FLT is a low-pass to the left
+and a high-pass to the right. Click a track to select it, click
 again to load it on the active deck.
 
 **Beat sync** matches the tempo, starts and jumps on the other deck's beat, and
@@ -77,7 +82,9 @@ the tempo fader and the nudge. It relies on the beatgrids: check them with
 `python tools/check_grids.py`, which compares each grid with the actual kicks.
 How `src/deck.c` plays a track: CD → (background reads, SH-2 DMA) → 2 MB cart
 ring per deck → (ADPCM decode on the SH-2) → work RAM → (SCU DMA) → ring
-buffers in sound RAM → SCSP slots, which do pitch and level. Each deck has two
+buffers in sound RAM → SCSP slots, which do pitch and level → the SCSP's DSP,
+which runs the EQ and filter (`tools/dsp/eq.py` assembles and simulates its
+program; `--check` prints the frequency response). Each deck has two
 sets of buffers and slots: a jump is prepared in the idle set, then swapped in.
 
 Loading is in the background too. The new track's first two seconds are read
@@ -92,7 +99,8 @@ Self-test builds play a fixed script; record them in Mednafen and compare with
 a reference decode. 1 = one deck (pitch, seek, pause), 2 = two decks
 (crossfader, mix, beat sync: how many ms the beats are apart). 4 = loading tracks
 on B while both play (check it with `tools/verify_loading.py`), timings in the
-status bar. 3 presses buttons on a schedule; check its end state
+status bar. 5 = EQ and filter (`tools/verify_eq.py`). 1, 2 and 4 bypass the EQ so
+that samples can be compared exactly. 3 presses buttons on a schedule; check its end state
 by eye (see `pad_script()` in `src/main.c`).
 
 ```bash

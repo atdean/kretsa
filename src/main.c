@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "deck.h"
+#include "dsp.h"
 #include "trackdb.h"
 #include "ui.h"
 
@@ -120,6 +121,19 @@ static void __unused xfade_set(uint8_t x)
 {
         xfade = x;
         levels_set();
+}
+
+/* Pass the mixer's knobs and kill switches on to the sound chip. */
+static void __unused knobs_set(uint8_t i)
+{
+        static const uint8_t to[UI_KNOBS] = { [UI_HI] = DSP_HI, [UI_MID] = DSP_MID, [UI_LOW] = DSP_LOW,
+                [UI_FILTER] = DSP_FILTER };
+
+        /* GAIN: +-12 dB in 0.375 dB steps */
+        deck_trim_set(decks[i], (int8_t)(ui.knob[i][UI_GAIN] / 2));
+        for (uint8_t k = UI_HI; k < UI_KNOBS; k++) {
+                dsp_set(i, to[k], ui.kill[i][k] ? -64 : ui.knob[i][k]);
+        }
 }
 
 /* ------------------------------------------------------------------ messages */
@@ -298,7 +312,16 @@ static void load_update(void)
  * KRETSA_SELFTEST=4, loading: A plays T000 from 0:00 and B T001, in sync; every
  *   6 s from 4 s on, the next track is loaded on B. Crossfader all A until 21 s,
  *   then all B. Timings in the status bar.
+ * KRETSA_SELFTEST=5, EQ: A plays T000 from 1:00; every 4 s the next setting in
+ *   eq_script. tools/verify_eq.py compares with the simulated filters.
  * KRETSA_SELFTEST=3 scripts button presses instead: see pad_script().      */
+#if KRETSA_SELFTEST == 5
+static const int8_t eq_script[][4] = {     /* low, mid, hi, filter */
+        { 0, 0, 0, 0 }, { -64, 0, 0, 0 }, { 0, -64, 0, 0 }, { 0, 0, -64, 0 }, { 32, -20, 10, 0 },
+        { 0, 0, 0, -16 }, { 0, 0, 0, -40 }, { 0, 0, 0, 20 }, { 0, 0, 0, 44 }, { 0, 0, 0, 0 }
+};
+#endif
+
 static void selftest(void)
 {
         static uint8_t step;
@@ -312,6 +335,15 @@ static void selftest(void)
         case 3: if (t >= 60 * 40) { deck_pause(&deck_a); step++; } break;
         case 4: if (t >= 60 * 42) { deck_play(&deck_a); step++; } break;
         default: break;
+        }
+#elif KRETSA_SELFTEST == 5
+        if (t >= 240U * step && step < sizeof(eq_script) / sizeof(eq_script[0])) {
+                const int8_t *e = eq_script[step++];
+                ui.knob[0][UI_LOW] = e[0];
+                ui.knob[0][UI_MID] = e[1];
+                ui.knob[0][UI_HI] = e[2];
+                ui.knob[0][UI_FILTER] = e[3];
+                knobs_set(0);
         }
 #elif KRETSA_SELFTEST == 4
         if (t >= 60U * (4 + 6 * step) && step < 10) {
@@ -363,7 +395,14 @@ static void pad_script(void)
                 { 1000, 1003, B_C, 335, 62 },           /* grab A's channel fader ... */
                 { 1003, 1023, B_C | B_DOWN, 0, 0 },     /* ... and pull it down some way */
                 { 1100, 1103, B_C, 390, 300 },          /* SPLIT: 'not yet' message */
-                { 1160, 1161, 0, 590, 225 },            /* rest on B's overview */
+                { 1160, 1163, B_C, 388, 159 },          /* kill B's LOW */
+                { 1200, 1203, B_C, 294, 189 },          /* A's filter knob ... */
+                { 1203, 1218, B_C | B_DOWN, 0, 0 },     /* ... down: low-pass */
+                { 1260, 1263, B_C, 410, 69 },           /* B's GAIN ... */
+                { 1263, 1275, B_C | B_UP, 0, 0 },       /* ... up */
+                { 1320, 1323, B_C, 294, 99 },           /* A's HI: move it ... */
+                { 1323, 1340, B_C | B_UP, 0, 0 },
+                { 1360, 1363, B_C, 294, 99 }, { 1372, 1375, B_C, 294, 99 },  /* ... and double-click: centred */
         };
         uint16_t now = 0;
         for (uint32_t i = 0; i < sizeof(script) / sizeof(script[0]); i++) {
@@ -478,6 +517,21 @@ static void click(const ui_control_t *c)
         case UI_TEMPO:
                 if (ui.synced[c->deck]) notify("Sync is on: deck %c sets the tempo", c->deck ? 'A' : 'B');
                 break;
+        case UI_KILL:
+                ui.kill[c->deck][c->arg] ^= true;
+                knobs_set(c->deck);
+                break;
+        case UI_KNOB: {                            /* double click: back to the middle */
+                static const ui_control_t *last;
+                static uint32_t last_at;
+                if (last == c && vblanks - last_at < 30) {
+                        ui.knob[c->deck][c->arg] = 0;
+                        knobs_set(c->deck);
+                }
+                last = c;
+                last_at = vblanks;
+                break;
+        }
         case UI_ROW: {
                 const uint32_t i = ui.top + c->arg;
                 if (i >= ui.db->count) break;
@@ -522,6 +576,16 @@ static void drag(const ui_control_t *c, int32_t from, int32_t dx, int32_t dy)
                 ui.volume[c->deck] = (uint8_t)limit(from + dy, 0, VOLUME_MAX);
                 levels_set();
                 break;
+        case UI_KNOB: {                            /* up is more; sticks in the middle */
+                int32_t v = limit(from - dy, -64, 64);
+                if (dy == 0) break;
+                if (v > -4 && v < 4) v = 0;
+                if (v != ui.knob[c->deck][c->arg]) {
+                        ui.knob[c->deck][c->arg] = (int8_t)v;
+                        knobs_set(c->deck);
+                }
+                break;
+        }
         case UI_XFADE:
                 xfade_set((uint8_t)limit(from + dx / 2, 0, XFADE_MAX));
                 break;
@@ -564,6 +628,7 @@ static void controls(void)
                             : grabbed->action == UI_VOLUME ? ui.volume[grabbed->deck]
                             : grabbed->action == UI_SCROLL ? (int32_t)ui.top : xfade;
                         click(grabbed);
+                        if (grabbed->action == UI_KNOB) grab_from = ui.knob[grabbed->deck][grabbed->arg];
                 }
         }
         if (!(down & B_C)) grabbed = NULL;
@@ -658,6 +723,10 @@ int main(void)
         deck_play(&deck_a);
         deck_play(&deck_b);
 #elif defined(SCRIPTED)
+        if (KRETSA_SELFTEST == 5) {
+                deck_seek(&deck_a, 44100 * 60);
+                xfade_set(0);
+        }
         deck_play(&deck_a);
         if (KRETSA_SELFTEST == 4) {
                 xfade_set(0);
@@ -691,9 +760,8 @@ int main(void)
                         status_at = vblanks;
                         if ((int32_t)(vblanks - notice_until) >= 0) status_line();
                 }
-                vdp2_sync();
                 const uint16_t t0 = cpu_frt_count_get();
-                vdp2_sync_wait();
+                for (const uint32_t v = vblanks; vblanks == v; ) { }
                 idle += (uint16_t)(cpu_frt_count_get() - t0);
 
                 if (vblanks - since >= 30) {       /* share of the last half second in use */
@@ -710,6 +778,7 @@ int main(void)
 
 static void vblank_in(void *work __unused)
 {
+        ui_vblank();
         vblanks++;
 #ifndef SCRIPTED
         pad_sample();

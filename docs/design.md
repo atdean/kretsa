@@ -108,5 +108,9 @@ Implemented in `src/ui.c`:
 - **Palettes:** bank 0 panels and browser thumbnails, banks 1 and 2 the same
   panel colours plus 128 for each deck's cover, bank 3 the waveforms.
 
-Not on screen for real yet: EQ, filter, gain, headphone cue, FX, loop buttons,
+Scroll registers are written first thing in the VBlank handler (`ui_vblank`),
+never through libyaul's `vdp2_sync`: it copies all registers after the decks'
+work, mid-picture, which restarts the scrolling layers half way down.
+
+Not on screen for real yet: headphone cue, FX, loop buttons,
  playlists, search, SD card, CRT mode. They are drawn unlit.

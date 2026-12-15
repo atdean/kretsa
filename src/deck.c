@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "deck.h"
+#include "dsp.h"
 
 #define BLOCK_BYTES        2048
 #define BLOCK_HEADER       8
@@ -67,6 +68,7 @@ void deck_audio_init(void)
         }
         scsp_slot_kyonex_execute();
 
+        dsp_init();
         /* 512 KB sound RAM (4 Mbit parts), 16-bit DAC, full master volume */
         scsp_mvol_set(scsp_mvol_pack(true, false, 0x0F));
         scu_dma_level_end_set(AUDIO_DMA_LEVEL, dma_end, NULL);
@@ -97,7 +99,16 @@ static uint32_t frames_per_vblank(uint16_t pw)
         return (pw & 0x7800) ? inc >> 1 : inc;        /* OCT is 0 or -1 */
 }
 
-static void slot_setup(uint8_t slot, uint32_t sa, uint8_t pan)
+/* The four DSP channels come back through the effect-return half of slots
+ * 0-3's level/pan word, whatever those slots themselves play. */
+static uint16_t __unused effect_return(uint8_t slot)
+{
+        return slot < 4 ? (7 << 5) | ((slot & 1) ? PAN_HARD_RIGHT : PAN_HARD_LEFT) : 0;
+}
+
+/* Through the EQ: no direct sound, full send to one DSP input. With
+ * DECK_DIRECT (the engine's self-tests compare exact samples), past it. */
+static void slot_setup(uint8_t slot, uint32_t sa, uint8_t pan, uint8_t input)
 {
         scsp_slot_word_set(slot, SCSP_SLOT_WORD_KYONEX,
             (1 << 5) |                         /* LPCTL: normal loop */
@@ -111,8 +122,15 @@ static void slot_setup(uint8_t slot, uint32_t sa, uint8_t pan)
         scsp_slot_word_set(slot, SCSP_SLOT_WORD_MDL, 0x0000);
         scsp_slot_word_set(slot, SCSP_SLOT_WORD_OCT_FNS, pitch_word(0));
         scsp_slot_word_set(slot, SCSP_SLOT_WORD_LFO, 0x0000);
-        scsp_slot_word_set(slot, SCSP_SLOT_WORD_ISEL, 0x0000);       /* no DSP send yet */
+#ifdef DECK_DIRECT
+        (void)input;
+        scsp_slot_word_set(slot, SCSP_SLOT_WORD_ISEL, 0x0000);
         scsp_slot_word_set(slot, SCSP_SLOT_WORD_PAN, (7 << 13) | ((uint16_t)pan << 8));
+#else
+        (void)pan;
+        scsp_slot_word_set(slot, SCSP_SLOT_WORD_ISEL, (uint16_t)(input << 3) | 7);
+        scsp_slot_word_set(slot, SCSP_SLOT_WORD_PAN, effect_return(slot));
+#endif
 }
 
 static void slots_off(deck_t *d)
@@ -369,7 +387,8 @@ void deck_init(deck_t *d, uint8_t first_slot, uint32_t ram_offset, uint8_t *cart
                 for (uint32_t i = 0; i <= DECK_RING_SAMPLES; i++) {
                         SOUND_RAM(d->ram[bank][side])[i] = 0;
                 }
-                slot_setup(d->slot[bank][side], d->ram[bank][side], side ? PAN_HARD_RIGHT : PAN_HARD_LEFT);
+                slot_setup(d->slot[bank][side], d->ram[bank][side], side ? PAN_HARD_RIGHT : PAN_HARD_LEFT,
+                    (uint8_t)(first_slot / 2 + side));
         }
         d->rate_word = 0xFFFF;             /* not a real value; 0 is, for normal speed */
         set_rate(d);
@@ -644,6 +663,7 @@ void decks_service(deck_t *const decks[], uint32_t count)
                 }
                 deck_service(d);
         }
+        dsp_service();
         monitored = (monitored + 1) % count;
         scsp_mslc_set(decks[monitored]->slot[decks[monitored]->bank][0]);
         dma_kick();
@@ -933,7 +953,7 @@ static void apply_level(deck_t *d)
         if (d->fader_tl < DECK_TL_OFF) {
                 /* autogain is dB in 8.8; one TL step is 0.375 dB = 96/256 */
                 const int32_t gain = (d->track != NULL) ? d->track->gain_db_8_8 : 0;
-                tl = DECK_HEADROOM_TL - gain / 96 + d->fader_tl;
+                tl = DECK_HEADROOM_TL - gain / 96 - d->trim_tl + d->fader_tl;
                 if (tl < 0) tl = 0;
                 if (tl > DECK_TL_OFF) tl = DECK_TL_OFF;
         }
@@ -941,6 +961,12 @@ static void apply_level(deck_t *d)
                 scsp_slot_word_set(d->slot[d->bank][0], SCSP_SLOT_WORD_TL, (uint16_t)tl);
                 scsp_slot_word_set(d->slot[d->bank][1], SCSP_SLOT_WORD_TL, (uint16_t)tl);
         }
+}
+
+void deck_trim_set(deck_t *d, int8_t tl)
+{
+        d->trim_tl = tl;
+        apply_level(d);
 }
 
 void deck_fader_set(deck_t *d, uint8_t tl)

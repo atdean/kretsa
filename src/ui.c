@@ -323,6 +323,9 @@ typedef struct {
 } deck_ui_t;
 
 static deck_ui_t dui[2];
+/* Scroll positions for the next VBlank; see ui_vblank(). */
+static struct { uint16_t wave_x[2], cursor_x, cursor_y; } scroll;
+static volatile bool scroll_ready;
 static bool new_frame;                          /* the next field starts a frame */
 
 /* waveform layer colours (4-bit) */
@@ -425,7 +428,7 @@ static void wave_update(uint8_t deck, uint32_t pos)
          * positions, the edges comb on displays that weave them together. */
         if (!new_frame) return;
         const int32_t sx = (left - (deck_x[deck] + 5)) & (WAVE_COLS * 8 - 1);
-        vdp2_scrn_scroll_x_set(deck ? VDP2_SCRN_NBG2 : VDP2_SCRN_NBG1, (fix16_t)(sx << 16));
+        scroll.wave_x[deck] = (uint16_t)sx;
 }
 
 static void overview_draw(uint8_t deck, int32_t from, int32_t to)
@@ -821,8 +824,25 @@ static void volume_draw(uint8_t deck, uint8_t v)
         s_show(UI_MIXER_X + (deck ? 81 : 46), UI_DECK_Y + 20);
 }
 
+static int32_t knob_x(uint8_t deck) { return UI_MIXER_X + (deck ? 128 : 12); }      /* centres */
+static int32_t knob_y(uint8_t k) { return UI_DECK_Y + 33 + k * 30; }
+
+static void knob_draw(uint8_t deck, uint8_t k, int8_t v)
+{
+        const uint8_t *f = ui_knob[(v + 64) * (UI_KNOB_FRAMES - 1) / 128];
+        s_begin(UI_KNOB_W, UI_KNOB_H, 0);
+        for (uint32_t i = 0; i < UI_KNOB_W * UI_KNOB_H; i++) surf[i] = (deck && f[i] == C_OR) ? C_BLUE : f[i];
+        s_show(knob_x(deck) - 11, knob_y(k) - 12);
+}
+
+static void kill_draw(uint8_t deck, uint8_t k, bool on)
+{
+        s_begin(4, 4, deck ? (on ? C_BLUE : C_BLUE_DIM) : (on ? C_OR : C_OR_OFF));
+        s_show(UI_MIXER_X + (deck ? 113 : 24), knob_y(k) + 4);
+}
+
 /* ------------------------------------------------------------------ controls */
-#define CONTROLS_MAX 112
+#define CONTROLS_MAX 128
 static ui_control_t controls[CONTROLS_MAX];
 static uint32_t ncontrols;
 
@@ -847,6 +867,12 @@ static void controls_init(void)
                 control(UI_MASTER, d, 0, x + 60, y + 221, 30, 18, NULL);
                 for (uint8_t i = 0; i < 8; i++) control(UI_HOTCUE, d, i, x + 93 + i * 18, y + 200, 17, 18, NULL);
                 control(UI_VOLUME, d, 0, UI_MIXER_X + (d ? 81 : 46), y + 20, 13, 150, NULL);
+                for (uint8_t k = 0; k < UI_KNOBS; k++) {
+                        control(UI_KNOB, d, k, knob_x(d) - 11, knob_y(k) - 12, 23, 25, NULL);
+                        if (k >= UI_HI && k <= UI_LOW) {
+                                control(UI_KILL, d, k, UI_MIXER_X + (d ? 95 : 23), knob_y(k) - 9, 22, 20, NULL);
+                        }
+                }
         }
         control(UI_XFADE, 0, 0, UI_MIXER_X + 34, UI_DECK_Y + 220, 73, 12, NULL);
         for (uint8_t r = 0; r < UI_LIST_ROWS; r++) {
@@ -873,6 +899,7 @@ void ui_update(const ui_state_t *s)
         static uint32_t tick;
 
         tick++;
+        scroll_ready = false;
         /* What we set now shows from the next field on. TVSTAT bit 1: 1 = the
          * odd field is being scanned, so the next one is even. */
         new_frame = (*(volatile uint16_t *)0x25F80004UL & 2) != 0;
@@ -881,13 +908,20 @@ void ui_update(const ui_state_t *s)
         top_bar(s, tick, la > lb ? la : lb);
         library_draw(s);
 
+        static int8_t knob[2][UI_KNOBS];
+        static bool kill[2][UI_KNOBS];
         for (uint8_t d = 0; d < 2; d++) {
                 if (s->volume[d] != volume[d]) volume_draw(d, volume[d] = s->volume[d]);
+                for (uint8_t k = 0; k < UI_KNOBS; k++) {
+                        if (s->knob[d][k] != knob[d][k]) knob_draw(d, k, knob[d][k] = s->knob[d][k]);
+                        if (s->kill[d][k] != kill[d][k]) kill_draw(d, k, kill[d][k] = s->kill[d][k]);
+                }
         }
         outline_set(s->hover, s->pressed);
         if (new_frame) {
-                vdp2_scrn_scroll_x_set(VDP2_SCRN_NBG3, (fix16_t)((-s->cursor_x & 1023) << 16));
-                vdp2_scrn_scroll_y_set(VDP2_SCRN_NBG3, (fix16_t)((-s->cursor_y & 1023) << 16));
+                scroll.cursor_x = (uint16_t)((512 - s->cursor_x) & 1023);
+                scroll.cursor_y = (uint16_t)(512 - s->cursor_y);
+                scroll_ready = true;
         }
 
         if (s->xfade != xfade) {
@@ -902,6 +936,22 @@ void ui_update(const ui_state_t *s)
                 s_bevel(cx, 0, 10, 12, C_CH5, C_WHITE, C_CH3);
                 s_rect(cx + 4, 2, 2, 8, C_SHADOW);
                 s_show(UI_MIXER_X + 34, UI_DECK_Y + 220);
+        }
+}
+
+void ui_vblank(void)
+{
+        /* Not through vdp2_sync(): libyaul copies all registers at the end of
+         * its VBlank handler, after the decks' work, when the picture has long
+         * started. Writing a layer's scroll position then restarts it half way
+         * down the screen. This runs first and writes only what moves. */
+        if (scroll_ready) {
+                volatile uint16_t * const r = (volatile uint16_t *)0x25F80000UL;
+                r[0x80 / 2] = scroll.wave_x[0];         /* SCXIN1 */
+                r[0x90 / 2] = scroll.wave_x[1];         /* SCXN2 */
+                r[0x94 / 2] = scroll.cursor_x;          /* SCXN3 */
+                r[0x96 / 2] = scroll.cursor_y;          /* SCYN3 */
+                scroll_ready = false;
         }
 }
 
@@ -973,7 +1023,7 @@ bool ui_init(const void *ui_bin)
                         pnd[(cx >> 6) * 4096 + cy * 64 + (cx & 63)] = v;
                 }
         }
-        /* Cursor layer: 2x2 cells in the corner of a 1024x1024 map that is
+        /* Cursor layer: 2x2 cells in the middle of a 1024x1024 map that is
          * otherwise blank; moving the cursor is scrolling the map. Its cells
          * must be in a bank with a free slot at T3, and the panels fill those
          * banks, so the first three panel cells (a corner of the rack ear,
@@ -1050,8 +1100,8 @@ bool ui_init(const void *ui_bin)
                 vdp2_scrn_cell_format_set(&f, &wm);
                 vdp2_scrn_scroll_y_set(f.scroll_screen, 0);
         }
-        const vdp2_scrn_normal_map_t cm = { .plane_a = PND_CURSOR, .plane_b = PND_CURSOR + 0x4000,
-                .plane_c = PND_CURSOR + 0x4000, .plane_d = PND_CURSOR + 0x4000 };
+        const vdp2_scrn_normal_map_t cm = { .plane_a = PND_CURSOR + 0x4000, .plane_b = PND_CURSOR + 0x4000,
+                .plane_c = PND_CURSOR + 0x4000, .plane_d = PND_CURSOR };
         f.scroll_screen = VDP2_SCRN_NBG3;
         f.cpd_base = VRAM;
         f.palette_base = (vdp2_cram_t)(CRAM + PAL_CURSOR);

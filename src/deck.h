@@ -91,6 +91,7 @@ typedef struct deck {
 
         int16_t pitch_x100;                /* pitch in 1/100 % (e.g. 120 = +1.20 %) */
         int16_t bend_x100;                 /* temporary extra: platter nudge, beat lock */
+        int8_t trim_tl;                    /* GAIN knob: louder, in the same steps */
         uint8_t fader_tl;                  /* extra attenuation from the mixer, 0.375 dB steps */
         deck_stats_t stats;
 } deck_t;
@@ -138,6 +139,8 @@ void deck_start(deck_t *d, uint32_t frame, const deck_t *ref);
 void deck_pitch_set(deck_t *d, int16_t pitch_x100);
 /* Extra speed on top of the pitch, in 1/100 %: the platter nudge. */
 void deck_bend_set(deck_t *d, int16_t bend_x100);
+/* GAIN knob, 0.375 dB per step; more than +16 eats the headroom. */
+void deck_trim_set(deck_t *d, int8_t tl);
 /* Mixer attenuation for this deck (crossfader, channel fader). */
 void deck_fader_set(deck_t *d, uint8_t tl);
 /* Blocking read for the main program; safe while decks are streaming. */

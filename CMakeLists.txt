@@ -48,12 +48,22 @@ add_custom_command(
     COMMENT "Drawing the UI panels"
     VERBATIM)
 
+# The EQ and filter run on the sound chip's DSP; this assembles their program.
+add_custom_command(
+    OUTPUT "${ui_dir}/dsp_eq.h"
+    COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/tools/dsp/eq.py" "${ui_dir}"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/dsp/eq.py"
+    COMMENT "Assembling the EQ's DSP program"
+    VERBATIM)
+
 add_executable(kretsa
     src/main.c
     src/deck.c
+    src/dsp.c
     src/ui.c
     src/bench.c
     "${ui_dir}/ui_gen.h"
+    "${ui_dir}/dsp_eq.h"
 )
 target_include_directories(kretsa PRIVATE src "${ui_dir}")
 # The ADPCM decoder runs in the VBlank interrupt for both decks: always optimise it.
@@ -63,6 +73,9 @@ if(KRETSA_BENCH)
 endif()
 if(KRETSA_SELFTEST)
     target_compile_definitions(kretsa PRIVATE KRETSA_SELFTEST=${KRETSA_SELFTEST})
+    if(KRETSA_SELFTEST MATCHES "^[124]$")   # these compare exact samples: bypass the EQ
+        target_compile_definitions(kretsa PRIVATE DECK_DIRECT)
+    endif()
 endif()
 target_compile_options(kretsa PRIVATE
     -Wall -Wextra -Wshadow -Wduplicated-cond -Wduplicated-branches

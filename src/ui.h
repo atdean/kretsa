@@ -27,9 +27,13 @@ enum ui_action {
         UI_FOCUS, UI_PLAY, UI_CUE, UI_CUE_PLAY, UI_SYNC, UI_MASTER,
         UI_HOTCUE,                      /* arg = 0-7 */
         UI_SEEK, UI_TEMPO, UI_VOLUME, UI_XFADE,
+        UI_KNOB,                        /* arg = enum ui_knob */
+        UI_KILL,                        /* arg = UI_HI .. UI_LOW */
         UI_ROW,                         /* arg = 0-6, visible row */
         UI_SCROLL
 };
+
+enum ui_knob { UI_GAIN, UI_HI, UI_MID, UI_LOW, UI_FILTER, UI_KNOBS };
 
 typedef struct {
         uint8_t action, deck, arg;
@@ -47,6 +51,8 @@ typedef struct {
         uint8_t focus;                  /* deck the pad controls */
         uint8_t xfade, xfade_max;
         uint8_t volume[2];              /* channel faders, lines down from the top: 0-140 */
+        int8_t knob[2][UI_KNOBS];       /* -64 .. +64 */
+        bool kill[2][UI_KNOBS];         /* HI, MID, LOW */
         int16_t cursor_x, cursor_y;
         const ui_control_t *hover;      /* outlined; NULL = none */
         bool pressed;                   /* ... in orange while held down */
@@ -68,7 +74,10 @@ void ui_notice(const char *s);
 void ui_deck_loaded(uint8_t deck);
 void ui_deck_waveform(uint8_t deck, const uint8_t *wfm);
 void ui_deck_cover(uint8_t deck, const uint8_t *cover);
-/* Once per frame: draw whatever changed. The caller does vdp2_sync(). */
+/* Once per frame: draw whatever changed. */
 void ui_update(const ui_state_t *s);
+/* First thing in the VBlank handler: move the layers. No vdp2_sync() needed
+ * (or wanted) once the UI runs. */
+void ui_vblank(void);
 
 #endif
