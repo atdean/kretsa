@@ -6,8 +6,10 @@
  *   D-pad  moves the cursor        C  click, or hold and drag a fader
  *   A      start/stop the active deck at its nearest cue point
  *   B      switch the active deck (its letter is lit)
- *   L/R    platter nudge, slower/faster, while the active deck isn't synced
- * * Built with KRETSA_SELFTEST, it plays a fixed script instead (see
+ *   L/R    platter nudge, slower/faster, while the active deck isn't synced;
+ *          stopped: move it by a millisecond
+ *   X      held while clicking a hot cue: removes it
+ * Built with KRETSA_SELFTEST, it plays a fixed script instead (see
  * selftest()), for tools/verify_playback.py to check against a recording.
  */
 #include <yaul.h>
@@ -18,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cues.h"
 #include "deck.h"
 #include "dsp.h"
 #include "irq.h"
@@ -404,6 +407,120 @@ static bool __unused hotcue(uint8_t i, int8_t n)
         }
         return false;
 }
+/* ------------------------------------------------------------------ scrubbing
+ * A stopped deck follows the hand. The audio is made ready when that lets go. */
+static bool scrubbing[2];
+
+static void __printflike(3, 4) notify_at(uint32_t frame, uint8_t i, const char *fmt, ...)
+{
+        char s[48];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(s, sizeof(s), fmt, ap);
+        va_end(ap);
+        const uint32_t ms = (uint32_t)((uint64_t)frame * 1000 / 44100);
+        notify("Deck %c: %s %lu:%02lu.%03lu", i ? 'B' : 'A', s, ms / 60000, ms / 1000 % 60, ms % 1000);
+}
+
+static bool stopped(uint8_t i)
+{
+        return decks[i]->track != NULL && !decks[i]->playing && !decks[i]->launch_set;
+}
+
+static void __unused scrub(uint8_t i, int32_t frame)
+{
+        deck_t *d = decks[i];
+
+        if (!stopped(i) || (d->next.track != NULL && !jumps[i].on)) return;
+        jump_cancel(i);
+        if (frame < 0) frame = 0;
+        if (frame >= (int32_t)d->frames) frame = (int32_t)d->frames - 1;
+        deck_scrub(d, (uint32_t)frame);
+        scrubbing[i] = true;
+        notify_at((uint32_t)frame, i, "at");
+}
+
+static void __unused scrub_end(uint8_t i)
+{
+        if (!scrubbing[i]) return;
+        scrubbing[i] = false;
+        if (stopped(i) && decks[i]->next.track == NULL) jump(i, deck_position(decks[i]), false, 0);
+}
+
+/* ------------------------------------------------------------------ own cues */
+static uint32_t cues_save_at;              /* VBlank to save them at, 0 = no need */
+
+static void cues_edited(uint8_t i, uint8_t n)
+{
+        const trackdb_record_t *t = decks[i]->track;
+
+        for (uint8_t k = 0; k < 2; k++) {          /* both decks may have this track */
+                if (decks[k]->track != t) continue;
+                deck_cue_changed(decks[k], n);
+                ui_deck_cues(k);
+        }
+        if (cues_changed(t) == CUES_FULL) notify("No room to keep more cues: this one lasts until you switch off");
+        else cues_save_at = (vblanks + 120) | 1;   /* after a few more, perhaps */
+}
+
+/* Store where the deck is, or the loop it is in. On the beat if it is playing,
+ * exactly there if it is stopped. */
+static void __unused cue_set(uint8_t i, uint8_t n)
+{
+        deck_t *d = decks[i];
+        trackdb_record_t *t = (trackdb_record_t *)(uintptr_t)d->track;     /* the library is in work RAM */
+
+        if (jumps[i].on) return;                   /* not there yet */
+        if (t->cue_count >= TRACKDB_MAX_CUES) {
+                notify("This track can't hold more cues");
+                return;
+        }
+        trackdb_cue_t q = { .type = CUE_TYPE_CUE, .hotcue = (int8_t)n };
+        if (d->loop.on) {
+                q.type = CUE_TYPE_LOOP;
+                q.start_frame = d->loop.start;
+                q.length_frames = d->loop.end - d->loop.start;
+        } else {
+                q.start_frame = d->playing ? deck_nearest_beat(d, deck_position(d)) : deck_position(d);
+        }
+        t->cues[t->cue_count++] = q;
+        notify_at(q.start_frame, i, "%s %u set at", d->loop.on ? "loop" : "hot cue", n + 1);
+        cues_edited(i, n);
+}
+
+static void __unused cue_remove(uint8_t i, uint8_t n)
+{
+        trackdb_record_t *t = (trackdb_record_t *)(uintptr_t)decks[i]->track;
+        bool found = false;
+
+        for (uint32_t k = 0; k < t->cue_count; ) {
+                if (t->cues[k].hotcue != (int8_t)n) {
+                        k++;
+                        continue;
+                }
+                found = true;
+                if (t->cues[k].type == CUE_TYPE_GRID) {
+                        t->cues[k++].hotcue = -1;          /* still marks the beat */
+                } else {
+                        t->cue_count--;
+                        memmove(&t->cues[k], &t->cues[k + 1], (t->cue_count - k) * sizeof(t->cues[0]));
+                }
+        }
+        if (!found) return;
+        notify("Deck %c: hot cue %u removed", i ? 'B' : 'A', n + 1);
+        cues_edited(i, n);
+}
+
+static void __unused cues_update(void)
+{
+        for (uint8_t i = 0; i < 2; i++) deck_cues_update(decks[i]);
+        if (cues_save_at == 0 || (int32_t)(vblanks - cues_save_at) < 0) return;
+        cues_save_at = 0;
+        const enum cues_result r = cues_save();
+        if (r == CUES_FULL) notify("Backup memory is full: your cues last until you switch off");
+        else if (r != CUES_OK) notify("Can't write to backup memory: your cues last until you switch off");
+}
+
 /* ------------------------------------------------------------------ loading
  * In the background: the old track plays on until the new one's first seconds
  * are in, then the deck switches over. Waveform and cover follow. */
@@ -676,6 +793,21 @@ static void pad_script(void)
                 { 1740, 1743, B_C, 577, 298 },          /* its RATE ... */
                 { 1743, 1758, B_C | B_UP, 0, 0 },       /* ... up */
                 { 1860, 1863, B_C, 60, 298 },           /* FX1: one back, PAN */
+                { 1920, 1923, B_B, 0, 0 },              /* active deck: A */
+                { 1950, 1953, B_C, 62, 255 },           /* stop it */
+                { 2010, 2013, B_C, 100, 150 },          /* grab its waveform ... */
+                { 2013, 2043, B_C | B_RIGHT, 0, 0 },    /* ... back, out of the loop */
+                { 2100, 2103, B_R, 0, 0 }, { 2110, 2113, B_R, 0, 0 },   /* 2 ms on */
+                { 2160, 2163, B_C, 155, 245 },          /* hot cue 3: set there */
+                { 2220, 2223, B_C, 170, 150 },          /* drag it on a little */
+                { 2223, 2235, B_C | B_LEFT, 0, 0 },
+                { 2280, 2283, B_C, 173, 245 },          /* set 4 ... */
+                { 2340, 2346, B_X, 0, 0 }, { 2342, 2345, B_C, 173, 245 },       /* ... and remove it */
+                { 2400, 2403, B_C, 155, 245 },          /* back to 3 */
+                { 2460, 2463, B_C, 62, 255 },           /* play */
+                { 2580, 2583, B_C, 200, 265 },          /* loop 4 beats ... */
+                { 2640, 2643, B_C, 191, 245 },          /* ... stored on 5 */
+                { 2760, 2763, B_C, 155, 245 },          /* to 3, playing */
         };
         uint16_t now = 0;
         for (uint32_t i = 0; i < sizeof(script) / sizeof(script[0]); i++) {
@@ -740,13 +872,13 @@ static void stop_at_cue(uint8_t i)
         deck_pause(decks[i]);
         jump(i, cue, false, 0);
 }
-static void click(const ui_control_t *c)
+static void click(const ui_control_t *c, uint16_t held)
 {
         deck_t *d = decks[c->deck];
 
         if (loading(c->deck) && (c->action == UI_PLAY || c->action == UI_CUE || c->action == UI_CUE_PLAY ||
             c->action == UI_SYNC || c->action == UI_MASTER || c->action == UI_HOTCUE || c->action == UI_SEEK ||
-            c->action == UI_LOOP_IN || c->action == UI_LOOP_OUT || c->action == UI_LOOP)) {
+            c->action == UI_LOOP_IN || c->action == UI_LOOP_OUT || c->action == UI_LOOP || c->action == UI_WAVE)) {
                 return;                            /* about to change tracks anyway */
         }
         if (jumps[c->deck].on && (c->action == UI_LOOP_IN || c->action == UI_LOOP_OUT || c->action == UI_LOOP)) {
@@ -779,7 +911,11 @@ static void click(const ui_control_t *c)
                 else ui.master = c->deck;
                 break;
         case UI_HOTCUE:
-                if (!hotcue(c->deck, c->arg)) notify("Nothing stored on hot cue %u", c->arg + 1);
+                if (held & B_X) cue_remove(c->deck, c->arg);
+                else if (!hotcue(c->deck, c->arg)) cue_set(c->deck, c->arg);
+                break;
+        case UI_WAVE:
+                if (d->playing) notify("Stop the deck to drag its waveform");
                 break;
         case UI_LOOP_IN:
                 loop_in(c->deck);
@@ -874,6 +1010,9 @@ static void drag(const ui_control_t *c, int32_t from, int32_t dx, int32_t dy)
                         if (p != d->pitch_x100) deck_pitch_set(d, (int16_t)p);
                 }
                 break;
+        case UI_WAVE:                              /* the music moves with the hand: 10 ms per pixel */
+                if (from - dx * 441 != (int32_t)deck_position(d)) scrub(c->deck, from - dx * 441);
+                break;
         case UI_VOLUME:
                 ui.volume[c->deck] = (uint8_t)limit(from + dy, 0, VOLUME_MAX);
                 levels_set();
@@ -935,21 +1074,40 @@ static void controls(void)
                         grab_y = cy;
                         grab_from = grabbed->action == UI_TEMPO ? decks[grabbed->deck]->pitch_x100
                             : grabbed->action == UI_VOLUME ? ui.volume[grabbed->deck]
+                            : grabbed->action == UI_WAVE ? (int32_t)deck_position(decks[grabbed->deck])
                             : grabbed->action == UI_SCROLL ? (int32_t)ui.top : xfade;
-                        click(grabbed);
+                        click(grabbed, down);
                         if (grabbed->action == UI_KNOB) grab_from = ui.knob[grabbed->deck][grabbed->arg];
                         if (grabbed->action == UI_FX_KNOB) grab_from = ui.fx_knob[grabbed->deck][grabbed->arg];
                 }
         }
-        if (!(down & B_C)) grabbed = NULL;
+        if (!(down & B_C)) {
+                if (grabbed != NULL && grabbed->action == UI_WAVE) scrub_end(grabbed->deck);
+                grabbed = NULL;
+        }
         else if (grabbed != NULL) drag(grabbed, grab_from, x - grab_x, y - grab_y);
+
+        /* A stopped deck: a millisecond per press, more when held */
+        static uint32_t fine_since;
+        static int8_t fine_deck = -1;
+        if (taps & (B_L | B_R)) fine_since = vblanks;
+        if ((down | taps) & (B_L | B_R) && grabbed == NULL && stopped(ui.focus)) {
+                if (taps & (B_L | B_R) || vblanks - fine_since > 24) {
+                        if (fine_deck >= 0 && fine_deck != ui.focus) scrub_end((uint8_t)fine_deck);
+                        fine_deck = (int8_t)ui.focus;
+                        scrub(ui.focus, (int32_t)deck_position(d) + (((down | taps) & B_R) ? 44 : -44));
+                }
+        } else if (fine_deck >= 0) {
+                scrub_end((uint8_t)fine_deck);
+                fine_deck = -1;
+        }
 
         sync_update();
         /* Platter nudge: only for decks mixed by hand */
         for (uint8_t i = 0; i < 2; i++) {
                 if (ui.synced[i]) continue;
                 int16_t bend = 0;
-                if (i == ui.focus && !ui.synced[i ^ 1]) {
+                if (i == ui.focus && !ui.synced[i ^ 1] && decks[i]->playing) {
                         bend = (down & B_R) ? NUDGE_X100 : (down & B_L) ? -NUDGE_X100 : 0;
                 }
                 if (bend != decks[i]->bend_x100) deck_bend_set(decks[i], bend);
@@ -1021,6 +1179,9 @@ int main(void)
         if (!ui.cart_ok) stop("No 4 MB RAM cart found. Kretsa needs one for its deck buffers.");
         ui.db = load_library();
         if (ui.db == NULL) stop("No track library on this disc. Make one with tools/trackconv.py.");
+#ifndef SCRIPTED
+        cues_init((trackdb_header_t *)(uintptr_t)ui.db);
+#endif
         ui.thumbs = read_file("THUMBS.BIN", THUMB_BUFFER, THUMB_BYTES) ? THUMB_BUFFER : NULL;
 
         /* 4 SCSP slots, 144 KB of sound RAM and 2 MB of cart each */
@@ -1076,6 +1237,7 @@ int main(void)
                 sync_update();
 #else
                 controls();
+                cues_update();
 #endif
                 for (uint32_t i = 0; i < 2; i++) {    /* ran off the end */
                         if (decks[i]->playing && deck_position(decks[i]) >= decks[i]->frames) deck_pause(decks[i]);

@@ -1156,22 +1156,69 @@ void deck_jump_begin(deck_t *d, uint32_t frame)
 
 /* Which part of the track to store for each hot cue: from half a beat before
  * it, as a jump may land there to be on the beat. */
-static void cues_plan(deck_t *d)
+static uint32_t cue_first(const deck_t *d, uint32_t frame)
 {
         uint32_t before = deck_half_beats(d, 1) + 512;
 
         if (before > FETCH_LEAD) before = FETCH_LEAD;
+        return (frame > before ? frame - before : 0) / FRAMES_PER_BLOCK;
+}
+
+static void cue_plan(deck_t *d, const trackdb_cue_t *q)
+{
+        const uint32_t first = cue_first(d, q->start_frame), end = first + DECK_CUE_BLOCKS;
+
+        d->cues[q->hotcue].first = first;
+        d->cues[q->hotcue].got = first;
+        d->cues[q->hotcue].end = end < d->blocks ? end : d->blocks;
+}
+
+static void cues_plan(deck_t *d)
+{
         memset(d->cues, 0, sizeof(d->cues));
         d->cue = -1;
+        d->cues_stale = 0;
         for (uint32_t i = 0; i < d->track->cue_count; i++) {
                 const trackdb_cue_t *q = &d->track->cues[i];
                 if (q->hotcue < 0 || q->hotcue >= DECK_CUES || q->start_frame >= d->frames) continue;
-                const uint32_t first = (q->start_frame > before ? q->start_frame - before : 0) / FRAMES_PER_BLOCK;
-                const uint32_t end = first + DECK_CUE_BLOCKS;
-                d->cues[q->hotcue].first = first;
-                d->cues[q->hotcue].got = first;
-                d->cues[q->hotcue].end = end < d->blocks ? end : d->blocks;
+                cue_plan(d, q);
         }
+}
+
+void deck_cue_changed(deck_t *d, uint32_t k)
+{
+        d->cues_stale |= (uint8_t)(1u << k);
+        deck_cues_update(d);
+}
+
+void deck_cues_update(deck_t *d)
+{
+        if (d->cues_stale == 0 || d->track == NULL) return;
+        cd_lock++;
+        for (uint32_t k = 0; k < DECK_CUES; k++) {
+                if (!(d->cues_stale & (1u << k))) continue;
+                /* The deck may be playing from the old one: wait until that's behind it */
+                if (d->cue == (int8_t)k) {
+                        if (oldest_block(d) < d->cues[k].end) continue;
+                        d->cue = -1;
+                }
+                if (cd_job.busy && cd_job.kind == JOB_CUE && cd_job.deck == d && cd_job.cue == k) cd_job_cancel();
+                d->cues[k].first = d->cues[k].got = d->cues[k].end = 0;
+                for (uint32_t i = 0; i < d->track->cue_count; i++) {
+                        const trackdb_cue_t *q = &d->track->cues[i];
+                        if (q->hotcue == (int8_t)k && q->start_frame < d->frames) cue_plan(d, q);
+                }
+                d->cues_stale &= (uint8_t)~(1u << k);
+        }
+        cd_lock--;
+}
+
+void deck_scrub(deck_t *d, uint32_t frame)
+{
+        settle(d);
+        if (d->playing) return;
+        d->pos = frame < d->frames ? frame : d->frames - 1;
+        d->pos_frac = 0;
 }
 
 bool deck_cue_enter(deck_t *d, uint32_t frame)
@@ -1182,6 +1229,7 @@ bool deck_cue_enter(deck_t *d, uint32_t frame)
                 const trackdb_cue_t *q = &d->track->cues[i];
                 if (q->start_frame != frame || q->hotcue < 0 || q->hotcue >= DECK_CUES) continue;
                 const uint32_t k = (uint32_t)q->hotcue, end = d->cues[k].end;
+                if (d->cues_stale & (1u << k)) continue;
                 /* all there, and enough of it wherever the beat puts us? */
                 if (d->cues[k].got < end || end == 0) continue;
                 if (end < d->blocks && (frame + half) / FRAMES_PER_BLOCK + DECK_START_BLOCKS > end) continue;

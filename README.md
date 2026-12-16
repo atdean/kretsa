@@ -70,7 +70,8 @@ Boots into the two-deck screen with tracks 1 and 2 loaded.
 | C | click; hold to drag a fader |
 | A | start or stop the active deck at its nearest cue point |
 | B | switch the active deck (its letter is lit) |
-| L / R | platter nudge, slower / faster (not while beat sync is on) |
+| L / R | platter nudge, slower / faster (not while beat sync is on); on a stopped deck, move it 1 ms |
+| X | held while clicking a hot cue: remove it |
 
 With the cursor: play/pause in place, CUE (stop at the nearest cue), CUP (play
 from it), SYNC, MST (which deck leads), hot cues, the overview strip (jump
@@ -83,6 +84,16 @@ Jumps (hot cues, overview, CUP) keep the beat: the other deck's with SYNC on,
 else the one the deck was on. Hot cues are kept in the RAM cart and land within
 about 0.25 s; they are read in the seconds after a track loads. Other places
 that aren't in the cart take about 0.7 s; the deck plays on until then.
+
+**Your own cues:** stop the deck and drag its waveform to the spot (10 ms per
+pixel; L and R for the last few milliseconds), then click an empty hot cue. On a
+playing deck it is set on the nearest beat, and while a loop runs it stores the
+loop. Hold X and click to remove one. They are saved in the Saturn's backup memory
+two seconds later, in one file (KRETSA_CUES), with room for over 100 tracks.
+
+Mednafen names its save files after the disc's contents, which change with every
+build. `tools/run-mednafen.sh` (the Run button) therefore puts a settings file for
+Kretsa alone, `kretsa.ss.cfg`, in Mednafen's `pgconfig` folder.
 
 Loops: 1/2 to 32 loop that many beats from the nearest beat; another length
 changes the running loop, the lit one ends it. Or click IN, then OUT; OUT again

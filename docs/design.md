@@ -141,6 +141,13 @@ turns with the decks' own checks.
 Changing effect: fade to nothing, swap in a program that clears its delay memory,
 then the new program, then fade in. Swapping is safe because nothing is heard.
 
+Scrubbing only moves the number (`deck_scrub`): the waveform follows it, and the
+audio is found or read when the hand lets go. A hot cue set by the user edits the
+track's record in work RAM; `src/cues.c` keeps all hot cues of edited tracks in
+backup memory and puts them back at start-up. Tracks are recognised by title,
+artist and length, so this survives making the library again. The cue's stored
+audio is read again too, but not while the deck still plays from the old copy.
+
 SCU interrupts go through the BIOS, which doesn't save MACH/MACL. `src/irq.c`
 wraps the handlers; anything that installs another one must do the same.
 

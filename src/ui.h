@@ -27,6 +27,7 @@ enum ui_action {
         UI_FOCUS, UI_PLAY, UI_CUE, UI_CUE_PLAY, UI_SYNC, UI_MASTER,
         UI_HOTCUE,                      /* arg = 0-7 */
         UI_LOOP_IN, UI_LOOP_OUT,
+        UI_WAVE,                        /* the waveform under the playhead */
         UI_LOOP,                        /* arg = length in half beats */
         UI_SEEK, UI_TEMPO, UI_VOLUME, UI_XFADE,
         UI_KNOB,                        /* arg = enum ui_knob */
@@ -82,6 +83,8 @@ void ui_notice(const char *s);
 void ui_deck_loaded(uint8_t deck);
 void ui_deck_waveform(uint8_t deck, const uint8_t *wfm);
 void ui_deck_cover(uint8_t deck, const uint8_t *cover);
+/* The track's hot cues have changed. */
+void ui_deck_cues(uint8_t deck);
 /* Once per frame: draw whatever changed. */
 void ui_update(const ui_state_t *s);
 /* First thing in the VBlank handler: move the layers. No vdp2_sync() needed

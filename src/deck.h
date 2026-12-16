@@ -101,6 +101,7 @@ typedef struct deck {
          * one last jumped to: its blocks come from there, not from the ring. */
         struct { uint32_t first, end; volatile uint32_t got; } cues[DECK_CUES];
         int8_t cue;                        /* -1 = none */
+        uint8_t cues_stale;                /* bit k: cue k changed, its store isn't yet */
         bool seg_wrap[DECK_SEGS];          /* the loop wraps inside this segment */
 
         /* the track being loaded, next to the one still playing */
@@ -145,6 +146,13 @@ void deck_load_cancel(deck_t *d);
  * buffer there. Follow with deck_start() or deck_seek(), at once. */
 bool deck_cue_enter(deck_t *d, uint32_t frame);
 void deck_load_commit(deck_t *d);
+/* The track's hot cue k was set, moved or removed: store its start anew. */
+void deck_cue_changed(deck_t *d, uint32_t k);
+/* Once per frame. */
+void deck_cues_update(deck_t *d);
+/* Show a stopped deck at another place, without preparing to play there: that
+ * takes a deck_seek() (or jump) when it has arrived. */
+void deck_scrub(deck_t *d, uint32_t frame);
 
 /* Read a file in the background, after anything the decks need. dst must have
  * room for whole 2 KB sectors. */

@@ -264,7 +264,7 @@ def two_deck(args):
 
     # Then alternate seconds of A and B alone. A's speed is constant apart from
     # the change at 35 s, so its position during B's seconds is interpolated.
-    end = min(64, int((len(RL) - n) / rate - t0))
+    end = min(60, int((len(RL) - n) / rate - t0))    # the references end soon after
     pa, pb_list = {}, {}
     guess = posA[8]
     last = 8.0

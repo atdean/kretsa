@@ -58,6 +58,7 @@ add_custom_command(
 
 add_executable(kretsa
     src/main.c
+    src/cues.c
     src/deck.c
     src/dsp.c
     src/irq.c

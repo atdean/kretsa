@@ -428,9 +428,14 @@ static void wave_update(uint8_t deck, uint32_t pos)
 
         /* Ring already holds strips [strip_lo, strip_hi]; extend, or restart
          * after a jump. A little is drawn ahead each frame. */
-        if (u->strip_lo > u->strip_hi || lo < u->strip_lo || lo > u->strip_hi + 1) {
+        if (u->strip_lo > u->strip_hi || hi < u->strip_lo - 1 || lo > u->strip_hi + 1) {
                 u->strip_lo = lo;
                 u->strip_hi = lo - 1;
+        }
+        /* Going backwards (scrubbing, loops): extend it on the left */
+        for (uint32_t n = 0; u->strip_lo > lo && n < 10; n++) {
+                wave_strip(deck, --u->strip_lo);
+                if (u->strip_hi - u->strip_lo >= WAVE_COLS) u->strip_hi--;
         }
         /* A new waveform fills in over a few frames rather than holding one up */
         for (uint32_t n = 0; u->strip_hi < hi && n < 10; n++) wave_strip(deck, ++u->strip_hi);
@@ -530,6 +535,22 @@ void ui_deck_cover(uint8_t deck, const uint8_t *cover)
         }
         s_show(deck_x[deck] + 5, UI_DECK_Y + 5);
 }
+/* Coloured by what is stored on them */
+static void hotcues_draw(uint8_t deck, const trackdb_record_t *t)
+{
+        for (int32_t i = 0; i < 8; i++) {
+                enum button_style st = B_DARK;
+                for (uint32_t k = 0; k < t->cue_count; k++) {
+                        if (t->cues[k].hotcue == i) {
+                                st = t->cues[k].type == CUE_TYPE_LOOP ? B_GREEN
+                                    : t->cues[k].type == CUE_TYPE_GRID ? B_OFF : B_BLUE;
+                        }
+                }
+                const char n[2] = { (char)('1' + i), '\0' };
+                button(deck_x[deck] + 93 + i * 18, UI_DECK_Y + 200, 17, 18, n, st);
+        }
+}
+
 static void deck_text(uint8_t deck, const trackdb_record_t *t)
 {
         deck_ui_t *u = &dui[deck];
@@ -548,18 +569,18 @@ static void deck_text(uint8_t deck, const trackdb_record_t *t)
         label(&CAPS, x + 76, y + 50, 80, s, C_CH5, C_CH2);
         label(&TEXT, x + 164, y + 46, 24, t->key < 24 ? key_names[t->key] : "--", C_LCD_ON, C_LCD_BG);
 
-        /* hot cues, coloured by what is stored on them */
-        for (int32_t i = 0; i < 8; i++) {
-                enum button_style st = B_DARK;
-                for (uint32_t k = 0; k < t->cue_count; k++) {
-                        if (t->cues[k].hotcue == i) {
-                                st = t->cues[k].type == CUE_TYPE_LOOP ? B_GREEN
-                                    : t->cues[k].type == CUE_TYPE_GRID ? B_OFF : B_BLUE;
-                        }
-                }
-                const char n[2] = { (char)('1' + i), '\0' };
-                button(x + 93 + i * 18, y + 200, 17, 18, n, st);
-        }
+        hotcues_draw(deck, t);
+}
+
+void ui_deck_cues(uint8_t deck)
+{
+        deck_ui_t *u = &dui[deck];
+
+        if (u->track == NULL) return;
+        hotcues_draw(deck, u->track);
+        u->strip_lo = 1;                        /* the markers in the waveforms */
+        u->strip_hi = 0;
+        u->play_px = -10;
 }
 
 /* Level meter beside the channel fader: 37 segments of 4 lines, two bars. */
@@ -937,6 +958,7 @@ static void controls_init(void)
         for (uint8_t d = 0; d < 2; d++) {
                 const int32_t x = deck_x[d], y = UI_DECK_Y;
                 control(UI_FOCUS, d, 0, x + 240, y + 3, 17, 20, NULL);
+                control(UI_WAVE, d, 0, x + 5, y + 68, 230, 100, NULL);
                 control(UI_SEEK, d, 0, x + 4, y + 172, 232, 24, NULL);
                 control(UI_TEMPO, d, 0, x + 241, y + 68, 15, 120, NULL);
                 control(UI_CUE, d, 0, x + 4, y + 200, 24, 18, NULL);

@@ -55,5 +55,16 @@ else
     image="$(realpath "$cue")"
 fi
 
+# Mednafen names backup memory files after the disc's contents, so each build
+# would start without the cues saved in the last one. Its settings file for this
+# game alone gives them one name.
+base="$(dirname "$exe")"
+[[ "$exe" == *.exe ]] || base="${MEDNAFEN_HOME:-$HOME/.mednafen}"
+override="$base/pgconfig/$(basename "$cue" .cue).ss.cfg"
+if [ ! -e "$override" ]; then
+    mkdir -p "$base/pgconfig" && echo 'filesys.fname_sav %f.%x' > "$override" ||
+        echo "warning: could not write $override; cues won't outlast this build" >&2
+fi
+
 echo "$exe ${args[*]} $image"
 exec "$exe" "${args[@]}" "$image"
