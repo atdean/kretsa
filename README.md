@@ -3,6 +3,8 @@
 A two-deck DJ application for the Sega Saturn, styled after 2000s software
 instruments and DJ tools, drawn as Saturn pixel art.
 
+<img src="docs/screenshot.png" width="704" alt="Kretsa running in Mednafen: two beat-synced decks with scrolling waveforms, hot cues and a running loop, the mixer between them, effects along the top and the track list below">
+
 Targets: real Saturn + Satiator + 4 MB RAM cart, and Mednafen with the 4 MB
 cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md).
 
