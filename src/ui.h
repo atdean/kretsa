@@ -17,9 +17,10 @@
 #include "deck.h"
 #include "trackdb.h"
 
-#define UI_COVER_BYTES 3840     /* Tnnn.CVP */
-#define UI_THUMB_BYTES 192      /* per track in THUMBS.BIN */
-#define UI_LIST_ROWS   7
+#define UI_COVER_BYTES 2560     /* Tnnn.CVP */
+#define UI_THUMB_BYTES 188      /* per track in THUMBS.BIN */
+#define UI_LIST_ROWS   8
+#define UI_CAP         11       /* a vertical fader's cap: it travels its control's height less this */
 
 /* What a control does. The UI only knows where they are; main.c acts. */
 enum ui_action {
@@ -35,7 +36,7 @@ enum ui_action {
         UI_FX_NAME,                     /* arg = 0: the effect before, 1: the next */
         UI_FX_KNOB,                     /* arg = 0-2 */
         UI_FX_ON,
-        UI_ROW,                         /* arg = 0-6, visible row */
+        UI_ROW,                         /* arg = 0-7, visible row */
         UI_SCROLL
 };
 
@@ -56,7 +57,7 @@ typedef struct {
         uint8_t master;                 /* deck the other one follows */
         uint8_t focus;                  /* deck the pad controls */
         uint8_t xfade, xfade_max;
-        uint8_t volume[2];              /* channel faders, lines down from the top: 0-140 */
+        uint8_t volume[2];              /* channel faders, down from the top: 0-140 */
         int8_t knob[2][UI_KNOBS];       /* -64 .. +64 */
         bool kill[2][UI_KNOBS];         /* HI, MID, LOW */
         uint8_t fx_type[2];             /* see dsp.h */

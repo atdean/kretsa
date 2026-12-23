@@ -14,6 +14,9 @@ TRACKS.DB
 Tnnn.ADP  stream of 2048-byte SDA blocks (see adpcm.py)
 Tnnn.WFM  waveform: header, overview bins, then detail columns
 Tnnn.CVR  64x64 cover, VDP1 RGB555 (bit 15 set), row-major; absent if no art
+Tnnn.CVP  48x48 cover for the UI: 128 colours (u16 RGB555), then an index a pixel
+THUMBS.BIN  188 bytes a track: 16 colours, then the middle 24x13 of the cover
+          at 4 bits a pixel; zeros if no art
 """
 import struct
 import unicodedata

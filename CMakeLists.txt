@@ -44,7 +44,7 @@ set(ui_src "${CMAKE_CURRENT_SOURCE_DIR}/tools/mockup")
 add_custom_command(
     OUTPUT "${ui_dir}/UI.BIN" "${ui_dir}/ui_gen.h"
     COMMAND Python3::Interpreter "${ui_src}/build_ui.py" "${ui_dir}"
-    DEPENDS "${ui_src}/build_ui.py" "${ui_src}/render_mockup.py" "${ui_src}/fonts.py" "${ui_src}/pixel.py"
+    DEPENDS "${ui_src}/build_ui.py" "${ui_src}/render_mockup.py" "${ui_src}/fonts.py" "${ui_src}/pixel.py" "${ui_src}/skin.py"
     COMMENT "Drawing the UI panels"
     VERBATIM)
 

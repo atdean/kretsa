@@ -27,7 +27,7 @@ cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md
 | `tools/verify_loops.py` | Checks a recording of the loop self-test, joins included |
 | `tools/verify_loading.py` | Checks a recording of the loading self-test for gaps and damage |
 | `tools/verify_playback.py` | Checks a Mednafen recording of the self-test build against the track |
-| `tools/mockup/` | UI drawing code: mockup renderer, and `build_ui.py`, which generates the Saturn's panels, palette and fonts at build time |
+| `tools/mockup/` | UI drawing code: `build_ui.py` generates the Saturn's panels, sprites, palette and fonts at build time; `render_mockup.py` shows the result with your library on the PC |
 | `tracks/overrides.json` | Metadata/cover corrections applied on top of MP3 tags |
 | `source-tracks/`, `tracks/covers/` | Your music and cover art (git-ignored) |
 | `library/` | Generated track library (git-ignored) |
@@ -49,6 +49,7 @@ cart. See [docs/targets.md](docs/targets.md) and [docs/design.md](docs/design.md
      keep its name **WSL**.
    - Right-click `CMakeLists.txt` → *Load CMake Project*, and enable the
      **Saturn Debug (WSL)** profile in place of the default *Debug* one.
+
 ## Building the track library
 
 ```powershell
@@ -57,7 +58,8 @@ python tools/trackconv.py source-tracks --preview build/preview
 
 BPM, beatgrid, key, autogain and cue points/loops come from Traktor's
 analysis stored inside the MP3s (ID3 `PRIV:TRAKTOR4`). Without it, only the
-`TBPM` tag is used and the grid is unknown. Formats are documented in
+`TBPM` tag is used and the grid is unknown. `--art-only` redraws the covers of a
+library already converted, without encoding the music again. Formats are documented in
 `tools/satdj/adpcm.py` and `tools/satdj/dbformat.py`.
 
 ## Using it (current build)
@@ -74,7 +76,7 @@ Boots into the two-deck screen with tracks 1 and 2 loaded.
 | X | held while clicking a hot cue: remove it |
 
 With the cursor: play/pause in place, CUE (stop at the nearest cue), CUP (play
-from it), SYNC, MST (which deck leads), hot cues, the overview strip (jump
+from it), SYNC, MASTER (which deck leads), hot cues, the overview strip (jump
 anywhere), tempo, channel faders, crossfader, and the mixer's knobs: drag up or
 down, double-click to centre. GAIN is ±12 dB; HI, MID and LOW go from silent to
 +6 dB, and clicking their names kills the band; FLT is a low-pass to the left
@@ -91,9 +93,13 @@ playing deck it is set on the nearest beat, and while a loop runs it stores the
 loop. Hold X and click to remove one. They are saved in the Saturn's backup memory
 two seconds later, in one file (KRETSA_CUES), with room for over 100 tracks.
 
-Mednafen names its save files after the disc's contents, which change with every
-build. `tools/run-mednafen.sh` (the Run button) therefore puts a settings file for
-Kretsa alone, `kretsa.ss.cfg`, in Mednafen's `pgconfig` folder.
+`tools/run-mednafen.sh` (the Run button) puts a settings file for Kretsa alone,
+`kretsa.ss.cfg`, in Mednafen's `pgconfig` folder, and leaves whatever is already
+set there. It makes the save files' names stay the same from build to build (they
+normally follow the disc's contents), and shows the picture unblurred at exactly
+2 or 3 screen pixels per pixel, whichever fits the screen. For another size set
+`ss.xscale` and `ss.yscale` in it to 2, 4 or 6. `ss.correct_aspect 1` gives a
+television's shape instead, but then some pixels come out wider than others.
 
 Loops: 1/2 to 32 loop that many beats from the nearest beat; another length
 changes the running loop, the lit one ends it. Or click IN, then OUT; OUT again
@@ -117,6 +123,9 @@ left or right half of the name to change it, ON to switch it, and drag the knobs
 Times and sweeps follow the deck's tempo and beatgrid.
 
 Click a track to select it, click again to load it on the active deck.
+
+The strip beside SYNC and MASTER is one beat wide and shows how far the deck is
+from the leading deck's beat while both play: left is behind, right is ahead.
 
 **Beat sync** matches the tempo, starts and jumps on the other deck's beat, and
 keeps steering so the beats stay together. Without it, beatmatch by hand with

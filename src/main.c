@@ -38,7 +38,7 @@
 #define UI_BIN_BUFFER   THUMB_BUFFER                    /* before the thumbs load */
 
 #define XFADE_MAX 32
-#define VOLUME_MAX 140                 /* fader travel in lines; this far down is off */
+#define VOLUME_MAX 140                 /* channel fader: this far down is off */
 #define NUDGE_X100 300                 /* platter nudge: 3 % faster or slower */
 
 void bench_run(uint32_t fad);
@@ -582,6 +582,7 @@ static void load_update(void)
 
                         const cdfs_filelist_entry_t *w = track_file(d->track, "WFM", WFM_BYTES);
                         const cdfs_filelist_entry_t *c = track_file(d->track, "CVP", UI_COVER_BYTES);
+                        if (c != NULL && c->size != UI_COVER_BYTES) c = NULL;      /* from an older converter */
                         loads[i].waits_wfm = w != NULL;
                         loads[i].waits_cover = c != NULL;
                         if (c != NULL) cd_file_request(&loads[i].cover, c->starting_fad, COVER_BUFFER(i), c->size);
@@ -768,46 +769,46 @@ static void pad_script(void)
         static const struct { uint16_t from, to, buttons; int16_t x, y; } script[] = {
                 { 60, 63, B_A, 0, 0 },                  /* play A from its nearest cue */
                 { 150, 153, B_B, 0, 0 },                /* active deck: B */
-                { 180, 183, B_C, 500, 245 },            /* click B's SYNC */
+                { 180, 183, B_C, 450, 127 },            /* click B's SYNC */
                 { 240, 243, B_A, 0, 0 },                /* play B, on the beat */
-                { 420, 423, B_C, 580, 245 },            /* click hot cue 4: jump, on the beat */
-                { 600, 603, B_C, 300, 408 },            /* click track 4 (2 clicks load it) */
-                { 640, 643, B_C, 300, 408 },            /* load it on B, keeps playing, synced */
-                { 900, 903, B_C, 352, 262 },            /* grab the crossfader ... */
+                { 420, 423, B_C, 545, 284 },            /* click hot cue 4: jump, on the beat */
+                { 600, 603, B_C, 340, 399 },            /* click track 4 (2 clicks load it) */
+                { 640, 643, B_C, 340, 399 },            /* load it on B, keeps playing, synced */
+                { 900, 903, B_C, 352, 305 },            /* grab the crossfader ... */
                 { 903, 960, B_C | B_RIGHT, 0, 0 },      /* ... and drag it all the way right */
-                { 1000, 1003, B_C, 335, 62 },           /* grab A's channel fader ... */
+                { 1000, 1003, B_C, 335, 187 },          /* grab A's channel fader ... */
                 { 1003, 1023, B_C | B_DOWN, 0, 0 },     /* ... and pull it down some way */
-                { 1100, 1103, B_C, 390, 300 },          /* SPLIT: 'not yet' message */
-                { 1160, 1163, B_C, 388, 159 },          /* kill B's LOW */
-                { 1200, 1203, B_C, 294, 189 },          /* A's filter knob ... */
+                { 1100, 1103, B_C, 570, 305 },          /* SPLIT: 'not yet' message */
+                { 1160, 1163, B_C, 366, 168 },          /* kill B's LOW */
+                { 1200, 1203, B_C, 297, 117 },          /* A's filter knob ... */
                 { 1203, 1218, B_C | B_DOWN, 0, 0 },     /* ... down: low-pass */
-                { 1260, 1263, B_C, 410, 69 },           /* B's GAIN ... */
+                { 1260, 1263, B_C, 406, 82 },           /* B's GAIN ... */
                 { 1263, 1275, B_C | B_UP, 0, 0 },       /* ... up */
-                { 1320, 1323, B_C, 294, 99 },           /* A's HI: move it ... */
+                { 1320, 1323, B_C, 335, 82 },           /* A's HI: move it ... */
                 { 1323, 1340, B_C | B_UP, 0, 0 },
-                { 1360, 1363, B_C, 294, 99 }, { 1372, 1375, B_C, 294, 99 },  /* ... and double-click: centred */
-                { 1440, 1443, B_C, 200, 265 },          /* A: loop 4 beats */
-                { 1560, 1563, B_C, 262, 298 },          /* FX1 on (ECHO) */
-                { 1620, 1623, B_C, 510, 298 }, { 1660, 1663, B_C, 510, 298 },   /* FX2: two further, FLANGE */
-                { 1700, 1703, B_C, 671, 298 },          /* on */
-                { 1740, 1743, B_C, 577, 298 },          /* its RATE ... */
+                { 1360, 1363, B_C, 335, 82 }, { 1372, 1375, B_C, 335, 82 },  /* ... and double-click: centred */
+                { 1440, 1443, B_C, 221, 267 },          /* A: loop 4 beats */
+                { 1560, 1563, B_C, 90, 52 },            /* FX1 on (ECHO) */
+                { 1620, 1623, B_C, 532, 34 }, { 1660, 1663, B_C, 532, 34 },   /* FX2: two further, FLANGE */
+                { 1700, 1703, B_C, 510, 52 },           /* on */
+                { 1740, 1743, B_C, 625, 38 },           /* its RATE ... */
                 { 1743, 1758, B_C | B_UP, 0, 0 },       /* ... up */
-                { 1860, 1863, B_C, 60, 298 },           /* FX1: one back, PAN */
+                { 1860, 1863, B_C, 56, 34 },            /* FX1: one back, PAN */
                 { 1920, 1923, B_B, 0, 0 },              /* active deck: A */
-                { 1950, 1953, B_C, 62, 255 },           /* stop it */
-                { 2010, 2013, B_C, 100, 150 },          /* grab its waveform ... */
+                { 1950, 1953, B_C, 30, 267 },           /* stop it */
+                { 2010, 2013, B_C, 100, 190 },          /* grab its waveform ... */
                 { 2013, 2043, B_C | B_RIGHT, 0, 0 },    /* ... back, out of the loop */
                 { 2100, 2103, B_R, 0, 0 }, { 2110, 2113, B_R, 0, 0 },   /* 2 ms on */
-                { 2160, 2163, B_C, 155, 245 },          /* hot cue 3: set there */
-                { 2220, 2223, B_C, 170, 150 },          /* drag it on a little */
+                { 2160, 2163, B_C, 92, 284 },           /* hot cue 3: set there */
+                { 2220, 2223, B_C, 170, 190 },          /* drag it on a little */
                 { 2223, 2235, B_C | B_LEFT, 0, 0 },
-                { 2280, 2283, B_C, 173, 245 },          /* set 4 ... */
-                { 2340, 2346, B_X, 0, 0 }, { 2342, 2345, B_C, 173, 245 },       /* ... and remove it */
-                { 2400, 2403, B_C, 155, 245 },          /* back to 3 */
-                { 2460, 2463, B_C, 62, 255 },           /* play */
-                { 2580, 2583, B_C, 200, 265 },          /* loop 4 beats ... */
-                { 2640, 2643, B_C, 191, 245 },          /* ... stored on 5 */
-                { 2760, 2763, B_C, 155, 245 },          /* to 3, playing */
+                { 2280, 2283, B_C, 125, 284 },          /* set 4 ... */
+                { 2340, 2346, B_X, 0, 0 }, { 2342, 2345, B_C, 125, 284 },       /* ... and remove it */
+                { 2400, 2403, B_C, 92, 284 },           /* back to 3 */
+                { 2460, 2463, B_C, 30, 267 },           /* play */
+                { 2580, 2583, B_C, 221, 267 },          /* loop 4 beats ... */
+                { 2640, 2643, B_C, 158, 284 },          /* ... stored on 5 */
+                { 2760, 2763, B_C, 92, 284 },           /* to 3, playing */
         };
         uint16_t now = 0;
         for (uint32_t i = 0; i < sizeof(script) / sizeof(script[0]); i++) {
@@ -849,8 +850,8 @@ static void pad_sample(void)
                 if (b & B_RIGHT) fx += speed;
                 if (b & B_UP) fy -= speed;
                 if (b & B_DOWN) fy += speed;
-                if (fx < 18 << 8) fx = 18 << 8;
-                if (fx > 684 << 8) fx = 684 << 8;
+                if (fx < 8 << 8) fx = 8 << 8;
+                if (fx > 695 << 8) fx = 695 << 8;
                 if (fy < 4 << 8) fy = 4 << 8;
                 if (fy > 472 << 8) fy = 472 << 8;
                 cursor_x = (int16_t)(fx >> 8);
@@ -929,7 +930,7 @@ static void click(const ui_control_t *c, uint16_t held)
         case UI_SEEK: {
                 int32_t px = click_x - (c->x + 1);
                 if (px < 0) px = 0;
-                uint32_t at = (uint32_t)((uint64_t)px * d->frames / 230);
+                uint32_t at = (uint32_t)((uint64_t)px * d->frames / (uint32_t)(c->w - 2));
                 if (at >= d->frames) at = d->frames - 1;
                 jump(c->deck, at, d->playing, 0);
                 break;
@@ -1004,8 +1005,8 @@ static void drag(const ui_control_t *c, int32_t from, int32_t dx, int32_t dy)
         switch (c->action) {
         case UI_TEMPO:
                 if (!ui.synced[c->deck]) {
-                        /* 0.15 % per line; sticks at 0 on the way past */
-                        int32_t p = limit(from + dy * DECK_PITCH_MAX / 55, -DECK_PITCH_MAX, DECK_PITCH_MAX);
+                        /* 0.14 % per line; sticks at 0 on the way past */
+                        int32_t p = limit(from + dy * DECK_PITCH_MAX / ((c->h - UI_CAP) / 2), -DECK_PITCH_MAX, DECK_PITCH_MAX);
                         if (p > -12 && p < 12) p = 0;
                         if (p != d->pitch_x100) deck_pitch_set(d, (int16_t)p);
                 }
@@ -1014,7 +1015,7 @@ static void drag(const ui_control_t *c, int32_t from, int32_t dx, int32_t dy)
                 if (from - dx * 441 != (int32_t)deck_position(d)) scrub(c->deck, from - dx * 441);
                 break;
         case UI_VOLUME:
-                ui.volume[c->deck] = (uint8_t)limit(from + dy, 0, VOLUME_MAX);
+                ui.volume[c->deck] = (uint8_t)limit(from + dy * VOLUME_MAX / (c->h - UI_CAP), 0, VOLUME_MAX);
                 levels_set();
                 break;
         case UI_KNOB: {                            /* up is more; sticks in the middle */
@@ -1182,7 +1183,9 @@ int main(void)
 #ifndef SCRIPTED
         cues_init((trackdb_header_t *)(uintptr_t)ui.db);
 #endif
-        ui.thumbs = read_file("THUMBS.BIN", THUMB_BUFFER, THUMB_BYTES) ? THUMB_BUFFER : NULL;
+        const cdfs_filelist_entry_t *th = find_entry("THUMBS.BIN");
+        if (th != NULL && th->size == ui.db->count * UI_THUMB_BYTES &&
+            read_file("THUMBS.BIN", THUMB_BUFFER, THUMB_BYTES)) ui.thumbs = THUMB_BUFFER;
 
         /* 4 SCSP slots, 144 KB of sound RAM and 2 MB of cart each */
         uint8_t *cart = (uint8_t *)dram_cart_area_get();

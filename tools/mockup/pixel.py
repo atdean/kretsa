@@ -1,8 +1,8 @@
-"""Tiny indexed-colour raster for Saturn pixel art (stdlib only).
+"""Drawing surface for Saturn pixel art (stdlib only).
 
-Everything is drawn into a grid of palette indices (704x480 for Kretsa), plus
-interlace helpers: ridges() finds 1-line features that flicker on a CRT and
-crt_filtered() softens them.
+Art is drawn in RGB, with antialiased shapes, and snapped to the nearest colour
+of a Saturn palette at the end. Interlace helpers: ridges() finds 1-line
+features that flicker on a CRT and crt_filtered() softens them.
 """
 import math
 import struct
@@ -20,148 +20,131 @@ def saturn_rgb(hex_rgb):
 
 
 class Palette:
+    """Up to 256 Saturn colours. Index 0 is transparent on the panel layer."""
+
     def __init__(self):
-        self.colors = []
-        self.names = {}
+        self.colors = [(0, 0, 0)]
+        self.names = {'hole': 0}
+        self._near = {}
 
-    def add(self, name, hex_rgb):
+    def add(self, name, rgb):
         self.names[name] = len(self.colors)
-        self.colors.append(saturn_rgb(hex_rgb))
-        return self.names[name]
+        self.colors.append(saturn_rgb(rgb) if isinstance(rgb, str) else rgb)
 
-    def add_rgb(self, rgb):
-        self.colors.append(rgb)
-        return len(self.colors) - 1
+    def ramp(self, prefix, a, b, n):
+        """n colours from a to b, both included: prefix0 .. prefix<n-1>."""
+        a, b = (saturn_rgb(c) if isinstance(c, str) else c for c in (a, b))
+        for i in range(n):
+            self.add(f'{prefix}{i}', tuple(to555(p + (q - p) * i / (n - 1)) for p, q in zip(a, b)))
 
     def __getitem__(self, name):
         return self.names[name]
 
+    def rgb(self, col):
+        return self.colors[self.names[col]] if isinstance(col, str) else col
+
+    def index(self, rgb):
+        """The nearest colour's index (never 0)."""
+        if rgb not in self._near:
+            # green counts most, as to the eye
+            self._near[rgb] = min(range(1, len(self.colors)), key=lambda i: sum(
+                w * (p - q) ** 2 for w, p, q in zip((3, 6, 2), rgb, self.colors[i])))
+        return self._near[rgb]
+
 
 class Canvas:
-    def __init__(self, w, h, palette, bg=0):
+    """RGB drawing surface; None = a hole, where the layers behind show.
+    Colours are palette names or (r, g, b)."""
+
+    def __init__(self, w, h, palette, bg=None):
         self.w, self.h, self.pal = w, h, palette
-        self.px = bytearray([bg]) * (w * h)
+        self.px = [palette.rgb(bg) if bg is not None else None] * (w * h)
 
-    # ---------------------------------------------------------- primitives
-    def c(self, col):
-        return self.pal[col] if isinstance(col, str) else col
-
-    def set(self, x, y, col):
-        if 0 <= x < self.w and 0 <= y < self.h:
-            self.px[y * self.w + x] = self.c(col)
-
-    def get(self, x, y):
-        return self.px[y * self.w + x]
+    def set(self, x, y, col, alpha=1.0):
+        if not (0 <= x < self.w and 0 <= y < self.h):
+            return
+        col, i = self.pal.rgb(col), y * self.w + x
+        if alpha < 1 and self.px[i] is not None:
+            col = tuple(round(p + (q - p) * alpha) for p, q in zip(self.px[i], col))
+        self.px[i] = col
 
     def rect(self, x, y, w, h, col):
-        col = self.c(col)
+        col = self.pal.rgb(col) if col is not None else None
+        x0, x1 = max(0, x), min(self.w, x + w)
         for yy in range(max(0, y), min(self.h, y + h)):
-            row = yy * self.w
-            for xx in range(max(0, x), min(self.w, x + w)):
-                self.px[row + xx] = col
+            self.px[yy * self.w + x0:yy * self.w + x1] = [col] * max(0, x1 - x0)
 
-    def hline(self, x, y, w, col):
-        self.rect(x, y, w, 1, col)
+    def frame(self, x, y, w, h, tl, br=None):
+        """1-pixel outline: top and left in tl, bottom and right in br."""
+        br = br or tl
+        self.rect(x, y, w, 1, tl); self.rect(x, y, 1, h, tl)
+        self.rect(x, y + h - 1, w, 1, br); self.rect(x + w - 1, y, 1, h, br)
 
-    def vline(self, x, y, h, col):
-        self.rect(x, y, 1, h, col)
+    def rows(self, x, y, w, cols):
+        for i, c in enumerate(cols):
+            self.rect(x, y + i, w, 1, c)
 
-    def frame(self, x, y, w, h, col, t=2):
-        """Outline; horizontal edges t lines tall (2 = present in both fields)."""
-        self.rect(x, y, w, t, col); self.rect(x, y + h - t, w, t, col)
-        self.vline(x, y, h, col); self.vline(x + w - 1, y, h, col)
+    def shape(self, x, y, w, h, inside, col, alpha=1.0, ss=6):
+        """Antialiased: inside(u, v) in pixels from (x, y). col may be a
+        function of (u, v), for gradients."""
+        n = ss * ss
+        off = [(i + 0.5) / ss for i in range(ss)]
+        for j in range(h):
+            for i in range(w):
+                hit = sum(1 for b in off for a in off if inside(i + a, j + b))
+                if hit:
+                    self.set(x + i, y + j, col(i + 0.5, j + 0.5) if callable(col) else col, alpha * hit / n)
 
-    def bevel(self, x, y, w, h, fill, hi, lo, inset=False, t=2):
-        """Raised (or inset) box: highlight top/left, shadow bottom/right.
-        Horizontal edges are t lines tall so they don't flicker in 480i."""
-        if inset:
-            hi, lo = lo, hi
-        self.rect(x, y, w, h, fill)
-        self.rect(x, y, w - 1, t, hi); self.vline(x, y, h - 1, hi)
-        self.rect(x + 1, y + h - t, w - 1, t, lo); self.vline(x + w - 1, y + 1, h - 1, lo)
+    def blit(self, x, y, img):
+        """img: (w, h, pixels), None = leave."""
+        w, h, px = img
+        for j in range(h):
+            for i in range(w):
+                if px[j * w + i] is not None:
+                    self.set(x + i, y + j, px[j * w + i])
 
-    def line(self, x0, y0, x1, y1, col):
-        dx, dy = abs(x1 - x0), -abs(y1 - y0)
-        sx, sy = (1 if x0 < x1 else -1), (1 if y0 < y1 else -1)
-        err = dx + dy
-        while True:
-            self.set(x0, y0, col)
-            if x0 == x1 and y0 == y1:
-                break
-            e2 = 2 * err
-            if e2 >= dy:
-                err += dy; x0 += sx
-            if e2 <= dx:
-                err += dx; y0 += sy
+    def crop(self, x, y, w, h):
+        return w, h, [self.px[(y + j) * self.w + x + i] for j in range(h) for i in range(w)]
 
-    def ellipse_fill(self, cx, cy, rx, ry, col):
-        for y in range(int(cy - ry) - 1, int(cy + ry) + 2):
-            for x in range(int(cx - rx) - 1, int(cx + rx) + 2):
-                u, v = (x + 0.5 - cx) / rx, (y + 0.5 - cy) / ry
-                if u * u + v * v <= 1.0:
-                    self.set(x, y, col)
-
-    def blit(self, x, y, w, h, indices):
-        for yy in range(h):
-            for xx in range(w):
-                self.set(x + xx, y + yy, indices[yy * w + xx])
-
-    # ---------------------------------------------------------- interlace
-    def lum_table(self):
-        return [(0.299 * r + 0.587 * g + 0.114 * b) / 255 for r, g, b in self.pal.colors]
-
-    def ridges(self, masks=(), thresh=0.2):
-        """Find 1-line features: pixels brighter (or darker) than both the line
-        above and below. On an interlaced CRT those exist in only one field and
-        flicker at 30 Hz. Returns {(x, y): height} for height > thresh."""
-        L = self.lum_table()
-        w, px = self.w, self.px
-        out = {}
-        for y in range(1, self.h - 1):
-            for x in range(w):
-                b = L[px[y * w + x]]
-                a = L[px[(y - 1) * w + x]]
-                c = L[px[(y + 1) * w + x]]
-                if b > a and b > c:
-                    hgt = min(b - a, b - c)
-                elif b < a and b < c:
-                    hgt = min(a - b, c - b)
-                else:
-                    continue
-                if hgt > thresh and not any(mx <= x < mx + mw and my <= y < my + mh
-                                            for mx, my, mw, mh in masks):
-                    out[(x, y)] = hgt
-        return out
-
-    def rgb(self):
-        return [self.pal.colors[i] for i in self.px]
-
-    def crt_filtered(self, masks=()):
-        """'CRT mode' variant: a [1 2 1]/4 vertical flicker filter applied only
-        around 1-line features, quantised to RGB555. Returns (rgb list, colours)."""
-        src = self.rgb()
-        out = list(src)
-        w = self.w
-        touch = set()
-        for (x, y) in self.ridges(masks):
-            touch.update(((x, y - 1), (x, y), (x, y + 1)))
-        for (x, y) in touch:
-            if 0 < y < self.h - 1:
-                a, b, c = src[(y - 1) * w + x], src[y * w + x], src[(y + 1) * w + x]
-                out[y * w + x] = tuple(to555((a[i] + 2 * b[i] + c[i]) // 4) for i in range(3))
-        return out, len(set(out))
+    def art(self, x, y, rows, cols):
+        """Pixel art: each character's colour in cols; others are left alone."""
+        for j, r in enumerate(rows):
+            for i, ch in enumerate(r):
+                if ch in cols:
+                    self.set(x + i, y + j, cols[ch])
 
     # ---------------------------------------------------------- output
-    def save_png(self, path, sx=1, sy=1, rows=None):
-        """Indexed PNG; sx/sy = nearest-neighbour scale. rows = subset of lines."""
-        lines = []
-        for y in (range(self.h) if rows is None else rows):
-            src = self.px[y * self.w:(y + 1) * self.w]
-            row = bytes(b for b in src for _ in range(sx))
-            lines.extend([b'\0' + row] * sy)
-        pal = b''.join(bytes(c) for c in self.pal.colors)
-        pal += bytes(3 * (256 - len(self.pal.colors)))
-        write_png(path, self.w * sx, len(lines), 3, b''.join(lines), pal)
+    def indices(self):
+        return bytes(0 if p is None else self.pal.index(p) for p in self.px)
+
+    def saturn(self):
+        """What the Saturn shows: every pixel in its palette colour."""
+        return [self.pal.colors[i] for i in self.indices()]
+
+    def ridges(self, thresh=0.2):
+        """1-line features: pixels brighter (or darker) than both the line above
+        and the one below by thresh. On an interlaced CRT those are in only one
+        field and flicker at 30 Hz. Returns {(x, y): height}."""
+        lum = [(0.299 * r + 0.587 * g + 0.114 * b) / 255 for r, g, b in self.saturn()]
+        w, out = self.w, {}
+        for y in range(1, self.h - 1):
+            for x in range(w):
+                a, b, c = lum[(y - 1) * w + x], lum[y * w + x], lum[(y + 1) * w + x]
+                d = min(b - a, b - c) if b > a else min(a - b, c - b)
+                if d > thresh:
+                    out[(x, y)] = d
+        return out
+
+    def crt_filtered(self):
+        """'CRT mode': a [1 2 1]/4 vertical filter, only around 1-line features."""
+        src = self.saturn()
+        out, w = list(src), self.w
+        for (x, y0) in self.ridges():
+            for y in (y0 - 1, y0, y0 + 1):
+                if 0 < y < self.h - 1:
+                    a, b, c = src[(y - 1) * w + x], src[y * w + x], src[(y + 1) * w + x]
+                    out[y * w + x] = tuple(to555((a[i] + 2 * b[i] + c[i]) // 4) for i in range(3))
+        return out
 
 
 def to555(v):
@@ -169,13 +152,12 @@ def to555(v):
     return (c5 << 3) | (c5 >> 2)
 
 
-def save_rgb_png(path, w, h, rgb, sx=1, sy=1):
+def save_rgb_png(path, w, h, rgb, scale=1):
     lines = []
     for y in range(h):
-        row = b''.join(bytes(p) * sx for p in rgb[y * w:(y + 1) * w])
-        lines.extend([b'\0' + row] * sy)
-    write_png(path, w * sx, h * sy, 2, b''.join(lines))
-
+        row = b''.join(bytes(p) * scale for p in rgb[y * w:(y + 1) * w])
+        lines.extend([b'\0' + row] * scale)
+    write_png(path, w * scale, h * scale, 2, b''.join(lines))
 
 def write_png(path, w, h, ctype, raw, pal=None):
     def chunk(t, d):

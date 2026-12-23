@@ -7,88 +7,88 @@ which also sounds like *crates*.
 
 ## References
 
-Early/mid-2000s software instruments and DJ tools, redrawn as Saturn pixel art:
+DJ software of the late 1990s and 2000s, redrawn as Saturn pixel art:
 
-- **Access Virus TI Control:** dark charcoal chassis, small caps section
-  headers on steel-blue tabs, red seven-segment LCD readouts, ranks of
-  identical knobs with value arcs.
-- **Reason 2.5:** hardware-rack framing, screws, bevelled metal, rack ears;
-  every panel feels like a physical device.
-- **Reaktor 4:** dense, utilitarian control panels; LED buttons; grouped boxes.
-- **Traktor DJ Studio 2/3:** two-deck layout, coloured waveforms with a
-  zoomed overview strip, mixer column between the decks, library list below,
-  blue-grey palette.
+- **Traktor** (the desktop program, up to Pro): where things are. Effects along
+  the top with the master tempo between them, two decks with the mixer in the
+  middle, crossfader below it, then a browser with a tree, favourites and list.
+- **Access Virus TI Control:** ranks of identical knobs with value arcs.
+- **Reason 2.5:** bevelled metal, panels that feel like a device.
+- **Reaktor 4:** dense, utilitarian panels; LED buttons; grouped boxes.
 
-Our own name, logo, icons and layout; borrowing the era, not any product's
-screens or trade dress.
+Our own name, logo, icons, type and drawing; borrowing the era and the
+arrangement, not any product's artwork or names.
 
 ## Screen
 
 **704 x 480, interlaced (VDP2 hi-res B + double-density interlace,
-`VDP2_TVMD_HORZ_HIRESO_B` / `VDP2_TVMD_INTERLACE_DOUBLE`). All layers 8 bpp
+`VDP2_TVMD_HORZ_HIRESO_B` / `VDP2_TVMD_INTERLACE_DOUBLE`). All layers
 paletted.** (Was 640 x 240 progressive; its 1:2 pixels made everything look
 squashed.)
 
-- Pixels are about 0.86:1 on NTSC, close to square, so art is drawn as
-  normal pixel art. Knobs and screws use ry = rx / 0.86 to come out round.
-- The outer 18 columns each side are in CRT overscan: rack ears only.
-- **2-line rule:** every horizontal edge, bevel, divider, meter segment and
-  LCD segment is 2 lines tall, so it exists in both fields and doesn't
-  flicker on a CRT. Big text (titles, LCD names, wordmark) uses the BIG font,
-  whose horizontal strokes are doubled.
-- Small text (5x7 CAPS/TEXT) keeps 1-px strokes for legibility; it is the only
-  part that flickers. `tools/mockup` writes a flicker map that flags it.
-- **CRT mode (setting):** a second set of tile/font graphics with a vertical
+- **Everything is drawn at 1:1 for square pixels.** Edges, bevels and dividers
+  are one pixel both ways, and nothing is made by scaling or repeating rows:
+  not the type, digits, knobs or covers. An NTSC television's pixels are 0.86:1,
+  so there the picture is a little narrower than drawn.
+- Curves (knobs, arcs, digits, logo) are drawn as shapes and antialiased to
+  shades that are in the palette. Text is plain 1-bit pixel type.
+- One-line edges flicker on a tube, more the stronger their contrast. So the
+  bevels are two or three grey steps, no more; bright one-line details are kept
+  for text, fader caps and meters. `tools/mockup/render_mockup.py` writes a
+  flicker map. (There used to be a 2-line rule: every horizontal edge doubled.
+  With verticals one pixel wide it looked stretched.)
+- Contents stay inside columns 11 to 692; the panels' background goes to the
+  edge, which a television may cut off.
+- **CRT mode (setting, not made yet):** a second set of graphics with a vertical
   [1 2 1] flicker filter applied around 1-line features only. Static data,
-  swapped at runtime; the mockup's CRT variant needs 208 colours. **Decided:
-  ship both.** Default crisp (emulators and upscalers weave the fields);
-  CRT mode is a setting for tube TVs.
+  swapped at runtime. **Decided: ship both.** Default crisp (emulators and
+  upscalers weave the fields); CRT mode is a setting for tube TVs.
 - VRAM: a 704x480 8 bpp bitmap won't fit VDP2's 512 KB alongside anything
-  else, so the chassis must be 8x8 cells (the plan anyway).
+  else, so the panels are 8x8 cells.
 - No VDP1 so far: nothing needs sprites, and libyaul's VDP1 sync wants the SCU
   DMA level the audio uses.
 - Layers: hi-res gives each VRAM bank 4 access slots per 8 dots (VDP2 manual,
   ch. 3). One 256-colour and two 16-colour cell layers fit, see Hardware mapping.
 - The waveforms scroll once per frame (30 Hz), not per field: otherwise their
-  edges comb on displays that weave the fields together.
+  edges comb on displays that weave the fields together. Level meters and long
+  titles move by the frame too.
 - 704 mode runs the Saturn at its faster clock. Switching raises an NMI, which
   halts the SH-2 DMA controller until its flag is cleared (see deck.c).
 - Not usable: libyaul's `HIRESO_AE/BE` 640/704x480 progressive modes need a
   31 kHz monitor.
+- **Mednafen** by default shows Saturn games at a television's shape, scaled by
+  a fraction and blurred: some rows and columns come out doubled, others not.
+  `tools/run-mednafen.sh` sets it to exactly 2 or 3 screen pixels per pixel.
 
 ## Palette
 
+`tools/mockup/skin.py`: 81 colours, all shared by the panels and live parts.
+
 | Role | Colour |
 |---|---|
-| Chassis | charcoal greys, 4-5 steps for bevels |
-| Section headers | steel blue tab, light text |
-| Active / on | orange LED, with a darker "off" orange |
-| Readouts | red or amber seven-segment on near-black |
-| Waveforms | blues: deep blue = bass-heavy, pale cyan = bright (WFM low/level ratio) |
-| Deck A / B | small coloured badges (orange A / blue B) |
+| Panels, bevels, text | `g0` to `g31`: 32 greys, slightly blue |
+| On, playing audio, deck B | cyan |
+| Effects, focus, deck A | orange |
+| Play, running loops, stored loops | green |
+| Playhead, clipping | red |
+| Waveforms | three blues, one inside the other: the more of the sound is above the bass, the taller the pale core |
+| Selection | steel blue |
 
-## Layout sketch
+## Drawing
 
-Superseded by the rendered mockup: `python tools/mockup/render_mockup.py`
-(writes `build/mockup/`). The rough structure below still holds; at 704x480
-the rows are: top bar 28, decks + mixer 244, FX row 32, browser 140, status 14.
+- `skin.py` draws the things that repeat: panels, wells, buttons, lights, knobs,
+  fader caps, icons, digits, logo.
+- `fonts.py` has the type: UI (8-pixel capitals, with lower case), BOLD and SMALL
+  (6-pixel capitals only), and the outlines the digits and logo are made from.
+- `build_ui.py` has the layout (`L`: every position, exported to the program as
+  `UI_...`), draws the static panels into `UI.BIN`, and puts the live parts'
+  sprites and fonts in `ui_gen.h`: 65 positions of each knob, digits, play
+  button, deck badges, fader caps, lights.
+- `render_mockup.py` puts tracks from the library in it, on the PC. `src/ui.c`
+  draws the same live parts the same way; keep them alike.
 
-```
-+---------------------------------------------------------------------------+
-| KRETSA logo  | clock | master tempo | rec | cart/CD status LEDs           |  ~12
-+-------------------------------+-----------+-------------------------------+
-| [cover] title / artist  A     |  MIXER    | [cover] title / artist  B     |
-| time  -05:54   BPM 148.00 +0.0|  gain  gain| time  BPM  key               |  ~28
-| ~~~~~~ scrolling waveform ~~~ |  hi    hi  | ~~~~~~ scrolling waveform ~~~|  ~36
-| ===== overview strip w/ cues =|  mid   mid | ===== overview strip ======= |  ~8
-| CUE PLAY SYNC  hot cues 1-8   |  lo    lo  | CUE PLAY SYNC  hot cues 1-8  |  ~16
-| loop 1/2 1 2 4 8 16  pitch    |  filter    | loop ...           pitch     |  ~16
-|                               |  |fader|   |                              |
-|                               |  <=xfade=> |                              |
-+-------------------------------+-----------+-------------------------------+
-| library: # | cover | title | artist | BPM | key | time                     |  ~100
-+---------------------------------------------------------------------------+
-```
+Rows, from the top: title bar 22, effects and master tempo 43, decks and mixer
+228, crossfader 25, browser 144, status 18.
 
 ## Hardware mapping
 
@@ -99,14 +99,15 @@ Implemented in `src/ui.c`:
   and covers are drawn into it when they change. The static art is generated at
   build time by `tools/mockup/build_ui.py` from the mockup's drawing code.
 - **NBG1 and NBG2, 16 colours: the waveforms** of decks A and B. Each is a ring
-  of 512 x 104 pixels, drawn 8 columns at a time ahead of the playhead and
+  of 512 x 96 pixels, drawn 8 columns at a time ahead of the playhead and
   scrolled by hardware behind transparent holes in NBG0. Window 0 (the left
   half of the screen) keeps each one in its own deck.
 - **NBG3, 16 colours: the mouse cursor**, a 16x16 arrow in an otherwise blank
   1024-pixel map; moving it is scrolling the map. The hover outline is drawn
   into NBG0, keeping the pixels beneath it.
-- **Palettes:** bank 0 panels and browser thumbnails, banks 1 and 2 the same
-  panel colours plus 128 for each deck's cover, bank 3 the waveforms.
+- **Palettes:** bank 0 panels and browser thumbnails (16 colours for each row),
+  banks 1 and 2 the same panel colours plus 128 for each deck's cover, bank 3
+  the waveforms.
 
 Scroll registers are written first thing in the VBlank handler (`ui_vblank`),
 never through libyaul's `vdp2_sync`: it copies all registers after the decks'

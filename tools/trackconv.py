@@ -1,14 +1,18 @@
 """Convert a folder of MP3s into the Saturn DJ track library.
 
     python tools/trackconv.py source-tracks [--preview build/preview]
+    python tools/trackconv.py source-tracks --art-only
 
 Per track it writes TRACKS/Tnnn.ADP (4-bit ADPCM, sector-aligned),
-Tnnn.WFM (waveform), Tnnn.CVR (64x64 cover), Tnnn.CVP (cover for the UI) and one TRACKS/TRACKS.DB with
-metadata, BPM, beatgrid anchor, key, autogain and cue points. Beatgrid/cues
-come from Traktor's own analysis (ID3 PRIV TRAKTOR4) when present.
+Tnnn.WFM (waveform), Tnnn.CVR (64x64 cover) and Tnnn.CVP (cover for the UI),
+and for all of them TRACKS/THUMBS.BIN (covers for the browser) and
+TRACKS/TRACKS.DB with metadata, BPM, beatgrid anchor, key, autogain and cue
+points. Beatgrid/cues come from Traktor's own analysis (ID3 PRIV TRAKTOR4)
+when present.
 
 Needs only Python 3.10+ and ffmpeg/ffprobe on PATH. Encoding is pure Python,
-spread over all CPU cores (about a minute per track per core).
+spread over all CPU cores (about a minute per track per core). --art-only
+redraws the covers of a library already converted, in a second or two.
 """
 import argparse
 import json
@@ -28,6 +32,9 @@ from satdj import adpcm, dbformat, id3, traktor  # noqa: E402
 
 RATE = 44100
 COVER_SIZE = 64
+# Covers as the UI shows them; UI_COVER_SIZE and UI_THUMB_* in mockup/build_ui.py
+CVP_SIZE = 48
+THUMB_W, THUMB_H = 24, 13
 # Fallback loudness target when there is no Traktor PCDB: our RMS (dBFS) that
 # maps to Traktor's 0 dB perceived level. Calibrated against the Traktor tracks.
 RMS_REFERENCE_DB = -8.5
@@ -157,9 +164,9 @@ def cover_rgb555(pic_bytes):
 
 
 def cover_indexed(pic_bytes, w, h, ncolors):
-    """(palette [ncolors] big-endian RGB555, w*h indices) for the Saturn UI.
-    w:h is chosen so the picture is square on screen (pixels are 0.86:1)."""
-    cmd = ['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-vf', f'scale={w}:{h}:flags=area',
+    """(palette [ncolors] big-endian RGB555, w*h indices) for the Saturn UI:
+    the cover w pixels square, the middle h lines of it."""
+    cmd = ['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-vf', f'scale={w}:{w}:flags=area,crop={w}:{h}',
            '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']
     raw = subprocess.run(cmd, input=pic_bytes, capture_output=True, check=True).stdout
     px = [tuple(raw[i:i + 3]) for i in range(0, len(raw), 3)]
@@ -169,6 +176,45 @@ def cover_indexed(pic_bytes, w, h, ncolors):
     pal = [0x8000 | (b >> 3) << 10 | (g >> 3) << 5 | (r >> 3) for r, g, b in cols]
     pal += [0x8000] * (ncolors - len(pal))
     return struct.pack(f'>{ncolors}H', *pal) + idx
+
+
+def find_picture(meta, tag, overrides):
+    """The cover's image file: named in the overrides, or the front cover in the tag."""
+    if meta.get('cover'):
+        return (overrides.parent / meta['cover']).read_bytes()
+    if tag.apic:
+        return next((p for p in tag.apic if p[1] == 3), tag.apic[0])[2]
+    return None
+
+
+def write_covers(tdir, base, pic):
+    """Tnnn.CVR and Tnnn.CVP; returns the track's 188 bytes of THUMBS.BIN:
+    16 colours, then two pixels to a byte, left one high."""
+    (tdir / f'{base}.CVR').write_bytes(cover_rgb555(pic))
+    (tdir / f'{base}.CVP').write_bytes(cover_indexed(pic, CVP_SIZE, CVP_SIZE, 128))
+    t = cover_indexed(pic, THUMB_W, THUMB_H, 16)
+    px = t[32:]
+    return t[:32] + bytes(px[i] << 4 | px[i + 1] for i in range(0, len(px), 2))
+
+
+def write_thumbs(tdir, thumbs):
+    none = bytes(32 + THUMB_W * THUMB_H // 2)
+    (tdir / 'THUMBS.BIN').write_bytes(b''.join(t or none for t in thumbs))
+
+
+def art_only(files, args, overrides):
+    """Covers again, for a library made from these same files."""
+    manifest = args.out / 'tracks.json'
+    have = [t['source'] for t in json.loads(manifest.read_text('utf-8'))] if manifest.exists() else []
+    if have != [f.name for f in files]:
+        sys.exit(f'{args.out} was not made from these files; run without --art-only')
+    thumbs = []
+    for n, f in enumerate(files):
+        meta, _, tag = read_metadata(f, overrides)
+        pic = find_picture(meta, tag, args.overrides)
+        thumbs.append(write_covers(args.out / 'TRACKS', f'T{n:03d}', pic) if pic else None)
+    write_thumbs(args.out / 'TRACKS', thumbs)
+    print(f'{sum(t is not None for t in thumbs)} covers redrawn')
 
 
 def traktor_lead_s(path):
@@ -213,6 +259,7 @@ def main():
     ap.add_argument('--preview', type=Path, help='also write decoded WAVs here')
     ap.add_argument('--overrides', type=Path, default=Path('tracks/overrides.json'))
     ap.add_argument('--jobs', type=int, default=os.cpu_count())
+    ap.add_argument('--art-only', action='store_true', help='only redraw the covers of an existing library')
     args = ap.parse_args()
 
     overrides = json.loads(args.overrides.read_text('utf-8')) if args.overrides.exists() else {}
@@ -221,6 +268,8 @@ def main():
         sys.exit(f'no .mp3 files in {args.src}')
     if len(files) > 999:
         sys.exit('more than 999 tracks')
+    if args.art_only:
+        return art_only(files, args, overrides)
     tdir = args.out / 'TRACKS'
     tdir.mkdir(parents=True, exist_ok=True)
     if args.preview:
@@ -234,7 +283,7 @@ def main():
                          pool.submit(job_encode, f, 1, bool(args.preview)),
                          pool.submit(job_analyse, f)))
         tracks, report = [], []
-        thumbs = {}
+        thumbs = []
         for n, (f, (fl, fr, fa)) in enumerate(zip(files, futs)):
             base = f'T{n:03d}'
             meta, tk, tag = read_metadata(f, overrides)
@@ -261,15 +310,9 @@ def main():
             (tdir / f'{base}.WFM').write_bytes(dbformat.pack_wfm(overview, columns))
 
             flags = 0
-            pic = None
-            if meta.get('cover'):           # override: image file, relative to the overrides file
-                pic = (args.overrides.parent / meta['cover']).read_bytes()
-            elif tag.apic:
-                pic = next((p for p in tag.apic if p[1] == 3), tag.apic[0])[2]
+            pic = find_picture(meta, tag, args.overrides)
+            thumbs.append(write_covers(tdir, base, pic) if pic else None)
             if pic:
-                (tdir / f'{base}.CVR').write_bytes(cover_rgb555(pic))
-                (tdir / f'{base}.CVP').write_bytes(cover_indexed(pic, 64, 56, 128))
-                thumbs[n] = cover_indexed(pic, 14, 12, 8)
                 flags |= dbformat.F_HAS_COVER
 
             # tempo, grid, key, gain, cues
@@ -327,9 +370,7 @@ def main():
                   f'{len(adp) / 1e6:.1f} MB')
 
     (tdir / 'TRACKS.DB').write_bytes(dbformat.pack_db(tracks, RATE))
-    # Browser thumbnails, 192 bytes per track: 8-colour palette, 14x12 indices, padding
-    (tdir / 'THUMBS.BIN').write_bytes(b''.join(
-        thumbs.get(i, b'').ljust(192, b'\0') for i in range(len(tracks))))
+    write_thumbs(tdir, thumbs)
     manifest = [{k: v for k, v in t.items()} for t in tracks]
     (args.out / 'tracks.json').write_text(json.dumps(manifest, indent=2, ensure_ascii=False), 'utf-8')
 
